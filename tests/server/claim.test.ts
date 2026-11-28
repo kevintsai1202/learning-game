@@ -123,7 +123,7 @@ describe('家長接手（POST /api/parent/claims/:code）', () => {
     expect(onClassChanged).toHaveBeenCalledWith(kidId);
     expect((await call('GET', '/api/parent/kids', undefined, mom.token)).body.kids.map((k: { id: string }) => k.id)).toEqual([kidId]);
     expect((await call('GET', '/api/me', undefined, tablet)).status).toBe(200);
-    const row = (await db.query<{ parent_id: string; used_at: Date | null }>('SELECT a.parent_id, c.used_at FROM accounts a JOIN claim_codes c ON c.account_id = a.id WHERE a.id = $1', [kidId]))[0];
+    const row = (await db.query<{ parent_id: string; used_at: Date | null }>('SELECT a.parent_id, c.used_at FROM accounts a JOIN claim_codes c ON c.account_id = a.id WHERE a.id = ?', [kidId]))[0];
     expect(row.parent_id).toBe(mom.user.id);
     expect(row.used_at).not.toBeNull();
 
@@ -144,7 +144,7 @@ describe('家長接手（POST /api/parent/claims/:code）', () => {
     const dad = await createUser(call, { parent: true, teacher: false });
     const results = await Promise.all([call('POST', `/api/parent/claims/${code}`, {}, mom.token), call('POST', `/api/parent/claims/${code}`, {}, dad.token)]);
     expect(results.map((x) => x.status).sort()).toEqual([200, 410]);
-    const owner = (await db.query<{ parent_id: string }>('SELECT parent_id FROM accounts WHERE id = $1', [kidId]))[0].parent_id;
+    const owner = (await db.query<{ parent_id: string }>('SELECT parent_id FROM accounts WHERE id = ?', [kidId]))[0].parent_id;
     expect([mom.user.id, dad.user.id]).toContain(owner);
   });
 

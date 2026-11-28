@@ -6,8 +6,8 @@
  *   兩個都要故意設才開；只設一個、或和 MAIL_SMTP_USERNAME 同時設就拒絕啟動。正式環境絕不能設
  * - 都沒設（或 SMTP 只設一半，會警告）：停用，寄信回「伺服器沒有設定寄信」
  * 不把信的內容寫進記錄（驗證與重設連結等於密碼）；寄信失敗只回三種固定訊息，SMTP 伺服器的回應不轉出、不寫進記錄。
+ * 本檔案不靜態引用 nodemailer 或 cloudflare:sockets，由進入點（worker.ts / main.ts）注入 createTransport。
  */
-import nodemailer from 'nodemailer';
 
 /** 一封信（純文字） */
 export interface MailMessage {
@@ -28,12 +28,12 @@ export interface Mailer {
   readonly outbox?: MailMessage[];
 }
 
-/** 這裡用到的 SMTP 傳輸介面（nodemailer 的 transporter 只用 sendMail；測試換成假的） */
+/** 這裡用到的 SMTP 傳輸介面（Workers SMTPS 與 Node nodemailer 共用） */
 export interface MailTransport {
   sendMail(mail: { from: string; to: string; subject: string; text: string }): Promise<unknown>;
 }
 
-/** Gmail SMTP 的連線設定：465 走 TLS（nodemailer 預設驗證憑證與主機名稱）；連線、打招呼、傳輸各有逾時 */
+/** Gmail SMTP 的連線設定：465 走 TLS；連線、打招呼、傳輸各有逾時 */
 export function smtpOptions(user: string, pass: string) {
   return {
     host: 'smtp.gmail.com',
@@ -46,7 +46,7 @@ export function smtpOptions(user: string, pass: string) {
   };
 }
 
-/** 寄信錯誤轉成固定訊息（依 nodemailer 的錯誤代碼） */
+/** 寄信錯誤轉成固定訊息（依錯誤代碼） */
 export function mailErrorMessage(err: unknown): string {
   const code = (err as { code?: unknown } | null)?.code;
   if (code === 'EAUTH') return '寄信帳號登入失敗';
@@ -59,7 +59,7 @@ const DEFAULT_FROM_NAME = '知識島大冒險';
 
 /**
  * 依環境變數建立寄信器（純函式：env 由呼叫的一方傳入，測試不碰 process.env）。
- * 測試模式設定錯誤時丟出例外（main.ts 會拒絕啟動）；SMTP 只設一半時回傳警告（只列變數名稱）。
+ * 測試模式設定錯誤時丟出例外；SMTP 只設一半時回傳警告（只列變數名稱）。
  */
 export function createMailer(
   env: Record<string, string | undefined>,
@@ -91,8 +91,11 @@ export function createMailer(
   const user = env.MAIL_SMTP_USERNAME?.trim();
   const pass = env.MAIL_SMTP_PASSWORD;
   if (user && pass) {
+    if (!opts.createTransport) {
+      throw new Error('啟用 SMTP 寄信時必須提供 createTransport 轉接實作');
+    }
     const options = smtpOptions(user, pass);
-    const transport = opts.createTransport ? opts.createTransport(options) : (nodemailer.createTransport(options) as unknown as MailTransport);
+    const transport = opts.createTransport(options);
     const from = env.MAIL_FROM?.trim() || `"${DEFAULT_FROM_NAME}" <${user}>`;
     return {
       mailer: {

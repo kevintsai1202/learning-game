@@ -1,35 +1,18 @@
 /**
- * 伺服器測試共用工具。
- * 預設用 PGlite 記憶體資料庫；設了 TEST_DATABASE_URL 就改連真正的 PostgreSQL（驗證 pg 轉接層與交易鎖定）。
+ * 伺服器測試共用工具（使用 Node 24 內建 node:sqlite 記憶體資料庫）。
  */
 import { createApp, type AppOptions } from '../../server/app';
-import { migrate, openDb, resetDb, type Db } from '../../server/db';
+import { migrate, resetDb, type Db } from '../../server/db';
+import { openDb } from '../../server/sqliteNode';
 import type { AvatarConfig } from '../../src/store/save';
 
 /**
- * 開一個測試用資料庫並建好資料表。
- * 真正的 PostgreSQL：每個測試檔用自己的 schema（測試檔平行執行時才不會互相清掉資料），關閉時刪掉。
+ * 開一個測試用 SQLite 記憶體資料庫並建好資料表。
  */
 export async function openTestDb(): Promise<Db> {
-  const url = process.env.TEST_DATABASE_URL;
-  if (!url) {
-    const db = await openDb({});
-    await migrate(db);
-    return db;
-  }
-  const schema = `test_${Math.random().toString(36).slice(2, 10)}`;
-  const admin = await openDb({ url });
-  await admin.query(`CREATE SCHEMA ${schema}`);
-  const db = await openDb({ url: `${url}${url.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}` });
+  const db = await openDb({});
   await migrate(db);
-  return {
-    ...db,
-    close: async () => {
-      await db.close();
-      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-      await admin.close();
-    },
-  };
+  return db;
 }
 
 export { resetDb };

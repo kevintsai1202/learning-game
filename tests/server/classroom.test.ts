@@ -48,7 +48,7 @@ describe('老師設定教室密碼', () => {
     expect(ok.status).toBe(200);
     expect(ok.body.room.hasClassPassword).toBe(true);
     // 雜湊存起來，不是明文
-    const row = (await db.query<{ class_password_hash: string }>('SELECT class_password_hash FROM rooms WHERE code = $1', [room.code]))[0];
+    const row = (await db.query<{ class_password_hash: string }>('SELECT class_password_hash FROM rooms WHERE code = ?', [room.code]))[0];
     expect(row.class_password_hash).toMatch(/^scrypt\$/);
     expect(row.class_password_hash).not.toContain(PASSWORD);
     // 班級清單也有
@@ -137,10 +137,10 @@ describe('名單與進島（GET /api/class/members、POST /api/class/members/:id
     expect(dev.body).toMatchObject({ account: { id: up.account.id, nickname: '小安' }, room: { code: room.code }, rooms: [{ code: room.code, nickname: '小安' }] });
     expect(dev.body.profile.name).toBe('安安');
     expect((await call('GET', '/api/me', undefined, dev.body.token)).status).toBe(200);
-    const token = (await db.query<{ via: string; room_code: string }>('SELECT via, room_code FROM tokens WHERE kind = $1 AND account_id = $2 AND via = $3', ['kid', up.account.id, 'tablet']))[0];
+    const token = (await db.query<{ via: string; room_code: string }>('SELECT via, room_code FROM tokens WHERE kind = ? AND account_id = ? AND via = ?', ['kid', up.account.id, 'tablet']))[0];
     expect(token).toEqual({ via: 'tablet', room_code: room.code });
 
-    const otherKid = (await db.query<{ account_id: string }>('SELECT account_id FROM class_members WHERE room_code = $1', [other.code]))[0];
+    const otherKid = (await db.query<{ account_id: string }>('SELECT account_id FROM class_members WHERE room_code = ?', [other.code]))[0];
     expect((await call('POST', `/api/class/members/${otherKid.account_id}/device`, {}, classroom)).status).toBe(404);
   });
 });
@@ -155,9 +155,9 @@ describe('老師在平板上新增學生（POST /api/class/members）', () => {
     expect(created.status).toBe(200);
     expect(created.body.member).toMatchObject({ nickname: '小華', avatar: AVATAR });
     expect(created.body).not.toHaveProperty('token');
-    const row = (await db.query<{ parent_id: string | null; room_code: string | null; pin_hash: string | null }>('SELECT parent_id, room_code, pin_hash FROM accounts WHERE id = $1', [created.body.member.id]))[0];
+    const row = (await db.query<{ parent_id: string | null; room_code: string | null; pin_hash: string | null }>('SELECT parent_id, room_code, pin_hash FROM accounts WHERE id = ?', [created.body.member.id]))[0];
     expect(row).toEqual({ parent_id: null, room_code: null, pin_hash: null });
-    const member = (await db.query<{ pin_hash: string | null; nickname: string }>('SELECT pin_hash, nickname FROM class_members WHERE account_id = $1', [created.body.member.id]))[0];
+    const member = (await db.query<{ pin_hash: string | null; nickname: string }>('SELECT pin_hash, nickname FROM class_members WHERE account_id = ?', [created.body.member.id]))[0];
     expect(member).toEqual({ pin_hash: null, nickname: '小華' });
     // 老師成員表看得到、沒有密碼
     const teacherView = await call('GET', `/api/teacher/rooms/${room.code}`, undefined, room.token);

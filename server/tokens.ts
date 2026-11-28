@@ -6,7 +6,7 @@
  * tokens.room_code 對 class、tablet 權杖是「用哪一班登入」（移出、重設密碼、換教室密碼時只撤銷那一班的）；家長權杖的這一欄不代表什麼。
  * 改版前的老師權杖（kind 'teacher'，綁房間）已停用，查到一律當作無效。
  */
-import type { Queryable } from './db';
+import { asBool, type Queryable } from './db';
 import { tokenHash } from './auth';
 
 /**
@@ -41,18 +41,21 @@ export type TokenIdentity =
 export async function lookupToken(q: Queryable, token: string, now: Date): Promise<TokenIdentity | null> {
   const hash = tokenHash(token);
   const row = (
-    await q.query<{ kind: string; via: string; account_id: string | null; user_id: string | null; token_room: string | null; account_exists: boolean; rooms: string[] | null }>(
-      `SELECT t.kind, t.via, t.account_id, t.user_id, t.room_code AS token_room, (a.id IS NOT NULL) AS account_exists,
-              (SELECT array_agg(m.room_code ORDER BY m.joined_at, m.room_code) FROM class_members m WHERE m.account_id = t.account_id) AS rooms
+    await q.query<{ kind: string; via: string; account_id: string | null; user_id: string | null; token_room: string | null; account_exists: number | boolean }>(
+      `SELECT t.kind, t.via, t.account_id, t.user_id, t.room_code AS token_room, (a.id IS NOT NULL) AS account_exists
        FROM tokens t LEFT JOIN accounts a ON a.id = t.account_id
-       WHERE t.token_hash = $1 AND t.expires_at > $2::timestamptz`,
+       WHERE t.token_hash = ? AND t.expires_at > ?`,
       [hash, now.toISOString()],
     )
   )[0];
   if (!row) return null;
-  if (row.kind === 'kid' && row.account_id && row.account_exists) {
+  if (row.kind === 'kid' && row.account_id && asBool(row.account_exists)) {
     const via: TokenVia = row.via === 'parent' ? 'parent' : row.via === 'tablet' ? 'tablet' : 'class';
-    return { kind: 'kid', accountId: row.account_id, rooms: row.rooms ?? [], via, tokenRoom: isClassLogin(via) ? row.token_room : null, hash };
+    const memberRows = await q.query<{ room_code: string }>(
+      'SELECT room_code FROM class_members WHERE account_id = ? ORDER BY joined_at, room_code',
+      [row.account_id],
+    );
+    return { kind: 'kid', accountId: row.account_id, rooms: memberRows.map((m) => m.room_code), via, tokenRoom: isClassLogin(via) ? row.token_room : null, hash };
   }
   if (row.kind === 'user' && row.user_id) return { kind: 'user', userId: row.user_id, hash };
   return null;
@@ -64,7 +67,7 @@ export async function lookupToken(q: Queryable, token: string, now: Date): Promi
  */
 export async function lookupAdminToken(q: Queryable, token: string, now: Date): Promise<{ hash: string } | null> {
   const hash = tokenHash(token);
-  const rows = await q.query("SELECT 1 FROM tokens WHERE token_hash = $1 AND kind = 'admin' AND expires_at > $2::timestamptz", [hash, now.toISOString()]);
+  const rows = await q.query("SELECT 1 FROM tokens WHERE token_hash = ? AND kind = 'admin' AND expires_at > ?", [hash, now.toISOString()]);
   return rows.length ? { hash } : null;
 }
 
@@ -74,7 +77,7 @@ export async function lookupClassroomToken(q: Queryable, token: string, now: Dat
   const row = (
     await q.query<{ room_code: string | null }>(
       `SELECT t.room_code FROM tokens t JOIN rooms r ON r.code = t.room_code
-       WHERE t.token_hash = $1 AND t.kind = 'classroom' AND t.expires_at > $2::timestamptz`,
+       WHERE t.token_hash = ? AND t.kind = 'classroom' AND t.expires_at > ?`,
       [hash, now.toISOString()],
     )
   )[0];

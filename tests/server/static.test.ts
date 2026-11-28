@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { makeClient, openTestDb } from './helpers';
-import { cacheControlOf } from '../../server/static';
+import { cacheControlOf, registerStatic } from '../../server/static';
 import type { Db } from '../../server/db';
 
 let db: Db;
@@ -57,7 +57,8 @@ describe('快取規則', () => {
 
 describe('提供前端', () => {
   it('首頁、程式、音檔都拿得到，快取標頭正確', async () => {
-    const { app } = makeClient(db, { staticDir: dist });
+    const { app } = makeClient(db);
+    registerStatic(app, dist);
     const home = await app.request('/');
     expect(home.status).toBe(200);
     expect(await home.text()).toContain('知識島大冒險');
@@ -72,7 +73,8 @@ describe('提供前端', () => {
   });
 
   it('API 路由不受影響；找不到的檔案 404；路徑穿越擋下', async () => {
-    const { app, call } = makeClient(db, { staticDir: dist });
+    const { app, call } = makeClient(db);
+    registerStatic(app, dist);
     const config = await call('GET', '/api/config');
     expect(config.status).toBe(200);
     expect(config.body).toEqual({ googleClientId: null, aiQuestions: false });

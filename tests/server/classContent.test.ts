@@ -5,7 +5,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoom, createUser, fakeClock, joinRoom, makeClient, openTestDb, resetDb } from './helpers';
-import { migrate, openDb, type Db } from '../../server/db';
+import { type Db } from '../../server/db';
 import { createFakeGenerator, type QuestionGenerator } from '../../server/ai';
 import { pruneAiUsage } from '../../server/classContent';
 import type { ContentPack } from '../../src/content/schema';
@@ -71,20 +71,12 @@ const content = (s: Ctx, token = s.kid.token, code = s.code) => s.call('GET', `/
 /** 孩子的班級資訊裡的 contentRev */
 const kidRev = async (s: Ctx) => (await s.call('GET', '/api/me', undefined, s.kid.token)).body.rooms[0].contentRev as number;
 
-describe('資料表第 15 版', () => {
-  it('v14 → v15：既有班級的 contentRev 是 0，多了班級題庫與 AI 用量的表', async () => {
-    const d = await openDb({});
-    try {
-      await migrate(d, { upTo: 14 });
-      await d.query("INSERT INTO rooms (code, name, teacher_hash, created_at) VALUES ('777777', '二年七班', 'h', now())");
-      await migrate(d);
-      expect((await d.query("SELECT content_rev FROM rooms WHERE code = '777777'"))[0].content_rev).toBe(0);
-      expect((await d.query('SELECT count(*)::int AS n FROM class_packs'))[0].n).toBe(0);
-      expect((await d.query('SELECT count(*)::int AS n FROM ai_usage'))[0].n).toBe(0);
-      await migrate(d);
-    } finally {
-      await d.close();
-    }
+describe('資料表 class_packs 與 ai_usage', () => {
+  it('初始班級的 contentRev 是 0，資料表存在且初始為空', async () => {
+    const s = await setup();
+    expect((await db.query<{ content_rev: number }>('SELECT content_rev FROM rooms WHERE code = ?', [s.code]))[0].content_rev).toBe(0);
+    expect((await db.query<{ n: number }>('SELECT count(*) AS n FROM class_packs'))[0].n).toBe(0);
+    expect((await db.query<{ n: number }>('SELECT count(*) AS n FROM ai_usage'))[0].n).toBe(0);
   });
 });
 
@@ -234,7 +226,7 @@ describe('老師 AI 出題', () => {
   it('每天的出題數紀錄保留 7 天（隱私權政策第 2 節）', async () => {
     const s = await setup();
     await aiRun(s, AI_REQ);
-    const count = async () => (await db.query<{ n: number }>('SELECT count(*)::int AS n FROM ai_usage'))[0].n;
+    const count = async () => Number((await db.query<{ n: number }>('SELECT count(*) AS n FROM ai_usage'))[0].n);
     expect(await count()).toBe(1);
     await pruneAiUsage(db, new Date('2026-10-19T10:00:00+08:00'));
     expect(await count()).toBe(1);

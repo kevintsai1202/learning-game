@@ -50,11 +50,11 @@ async function adminLogin(call: ReturnType<typeof client>['call'], email = ADMIN
 /** 改孩子雲端存檔的回合紀錄、遊玩時間與金幣 */
 async function setUsage(accountId: string, history: { date: string; subject: string; total: number }[], playLog: Record<string, number>, coins = 0) {
   const rows = history.map((h) => ({ activityId: `${h.subject}.x`, subject: h.subject, date: h.date, total: h.total, correct: h.total, stars: 3, coins: 1, seconds: 60 }));
-  await db.query(`UPDATE accounts SET profile = jsonb_set(jsonb_set(jsonb_set(profile, '{history}', $2::jsonb), '{playLog}', $3::jsonb), '{coins}', $4::jsonb) WHERE id = $1`, [
-    accountId,
+  await db.query("UPDATE accounts SET profile = json_set(json_set(json_set(profile, '$.history', json(?)), '$.playLog', json(?)), '$.coins', ?) WHERE id = ?", [
     JSON.stringify(rows),
     JSON.stringify(playLog),
-    JSON.stringify(coins),
+    coins,
+    accountId,
   ]);
 }
 
@@ -107,7 +107,7 @@ describe('總覽與明細', () => {
     await createUser(call, { parent: true, teacher: false });
     await setUsage(bao.account.id, [{ date: '2026-10-13', subject: 'math', total: 10 }, { date: '2026-10-14', subject: 'zh', total: 8 }], { '2026-10-13': 600, '2026-10-14': 1200 }, 50);
     await setUsage(mei.account.id, [{ date: '2026-10-14', subject: 'math', total: 5 }], { '2026-10-14': 300 }, 7);
-    await db.query("INSERT INTO ai_usage (user_id, day, count) SELECT owner_id, '2026-10-14', 10 FROM rooms WHERE code = $1", [room.code]);
+    await db.query("INSERT INTO ai_usage (user_id, day, count) SELECT owner_id, '2026-10-14', 10 FROM rooms WHERE code = ?", [room.code]);
     return { room, bao, mei };
   }
 
@@ -164,7 +164,7 @@ describe('匿名造訪', () => {
     expect((await call('POST', '/api/visit', { device: 'x'.repeat(32) + '<' })).status).toBe(400);
     clock.advance(24 * 3600 * 1000);
     expect((await call('POST', '/api/visit', { device }, undefined, pages)).status).toBe(200);
-    const rows = await db.query<{ day: string; host: string; n: number }>("SELECT day::text AS day, host, count(*)::int AS n FROM visits GROUP BY day, host ORDER BY day, host");
+    const rows = await db.query<{ day: string; host: string; n: number }>('SELECT day, host, count(*) AS n FROM visits GROUP BY day, host ORDER BY day, host');
     expect(rows).toEqual([
       { day: '2026-10-14', host: 'pages', n: 1 },
       { day: '2026-10-14', host: 'zeabur', n: 1 },
@@ -182,8 +182,8 @@ describe('匿名造訪', () => {
   it('沒開監控（沒設 ADMIN_EMAILS）也照樣計數；90 天前的刪掉', async () => {
     const { call } = client({ adminEmails: [] });
     expect((await call('POST', '/api/visit', { device })).status).toBe(200);
-    await db.query("INSERT INTO visits (day, device_hash, host, first_at) VALUES ('2026-07-01', 'old', 'other', now())");
+    await db.query("INSERT INTO visits (day, device_hash, host, first_at) VALUES ('2026-07-01', 'old', 'other', datetime('now'))");
     await pruneVisits(db, new Date(START));
-    expect((await db.query<{ n: number }>('SELECT count(*)::int AS n FROM visits'))[0].n).toBe(1);
+    expect((await db.query<{ n: number }>('SELECT count(*) AS n FROM visits'))[0].n).toBe(1);
   });
 });

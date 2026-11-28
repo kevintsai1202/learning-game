@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createRoom, createUser, fakeClock, joinRoom, makeClient, openTestDb, resetDb } from './helpers';
-import { migrate, openDb, type Db } from '../../server/db';
+import { type Db } from '../../server/db';
 import { createFakeGenerator, type GenerateInput, type QuestionGenerator } from '../../server/ai';
 import { pruneAiReports } from '../../server/analysis';
 
@@ -39,10 +39,10 @@ function spy(output?: (input: GenerateInput) => unknown) {
 /** 改孩子雲端存檔裡的指標統計與遊玩紀錄 */
 async function setStats(accountId: string, indicators: Record<string, { attempts: number; firstTry: number }>, sessions = 3) {
   const history = Array.from({ length: sessions }, (_, i) => ({ activityId: 'math.times', subject: 'math', date: `2026-10-${String(10 + i).padStart(2, '0')}`, total: 10, correct: 8, stars: 2, coins: 3, seconds: 60 }));
-  await db.query(`UPDATE accounts SET profile = jsonb_set(jsonb_set(profile, '{indicators}', $2::jsonb), '{history}', $3::jsonb) WHERE id = $1`, [
-    accountId,
+  await db.query("UPDATE accounts SET profile = json_set(json_set(profile, '$.indicators', json(?)), '$.history', json(?)) WHERE id = ?", [
     JSON.stringify(indicators),
     JSON.stringify(history),
+    accountId,
   ]);
 }
 
@@ -187,19 +187,11 @@ describe('孩子的 AI 分析', () => {
   });
 });
 
-describe('資料表第 16 版與清理', () => {
-  it('v15 → v16 多了 ai_reports；30 天前的分析結果刪掉', async () => {
-    const d = await openDb({});
-    try {
-      await migrate(d, { upTo: 15 });
-      await migrate(d);
-      expect((await d.query('SELECT count(*)::int AS n FROM ai_reports'))[0].n).toBe(0);
-    } finally {
-      await d.close();
-    }
+describe('資料表 ai_reports 與清理', () => {
+  it('30 天前的分析結果刪掉', async () => {
     const s = await setup();
     await teacherAi(s);
-    const count = async () => (await db.query<{ n: number }>('SELECT count(*)::int AS n FROM ai_reports'))[0].n;
+    const count = async () => Number((await db.query<{ n: number }>('SELECT count(*) AS n FROM ai_reports'))[0].n);
     expect(await count()).toBe(1);
     await pruneAiReports(db, new Date('2026-11-01T10:00:00+08:00'));
     expect(await count()).toBe(1);

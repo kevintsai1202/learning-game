@@ -10,7 +10,7 @@
  */
 import { randomInt } from 'node:crypto';
 import type { Context, Hono } from 'hono';
-import type { Db } from './db';
+import { isUniqueViolation, type Db } from './db';
 import { ApiError, readBody } from './http';
 import { newUserId } from './auth';
 import { maskEmail, type GoogleIdentity } from './google';
@@ -48,7 +48,7 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
   /** 這個大人帳號綁定的 Google（email 遮罩） */
   const linksOf = async (userId: string): Promise<UserGoogleLinksResponse> => ({
     google: (
-      await db.query<{ google_sub: string; email: string | null }>('SELECT google_sub, email FROM user_google_links WHERE user_id = $1 ORDER BY linked_at, google_sub', [userId])
+      await db.query<{ google_sub: string; email: string | null }>('SELECT google_sub, email FROM user_google_links WHERE user_id = ? ORDER BY linked_at, google_sub', [userId])
     ).map((r) => ({ id: r.google_sub, email: r.email ? maskEmail(r.email) : '（沒有 email 的 Google 帳號）' })),
   });
 
@@ -56,7 +56,7 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
     deps.checkFlood(c);
     const body = await readBody(c, googleTokenRequest);
     const g = await deps.verifyGoogleToken(body.idToken);
-    const row = (await db.query<UserRow>('SELECT u.* FROM users u JOIN user_google_links l ON l.user_id = u.id WHERE l.google_sub = $1', [g.sub]))[0];
+    const row = (await db.query<UserRow>('SELECT u.* FROM users u JOIN user_google_links l ON l.user_id = u.id WHERE l.google_sub = ?', [g.sub]))[0];
     if (!row) {
       throw new ApiError(
         404,
@@ -64,7 +64,7 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
         '這個 Google 帳號還沒有綁定知識島的帳號。已經有帳號的話，請先用帳號名稱和密碼登入，再到「帳號設定」綁定 Google；還沒有帳號的話，可以直接用 Google 註冊。',
       );
     }
-    await db.query('UPDATE users SET last_login = $2::timestamptz WHERE id = $1', [row.id, now().toISOString()]);
+    await db.query('UPDATE users SET last_login = ? WHERE id = ?', [now().toISOString(), row.id]);
     return c.json<UserSessionResponse>({ token: await deps.issueUserToken(row.id), user: userInfo(row) });
   });
 
@@ -78,8 +78,8 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
 
     /** 查是 Google 還是 email 已經有人用了（帳號名稱是自動產生的，撞名時換一個重試，不算衝突） */
     const conflict = async (): Promise<ApiError | null> => {
-      if ((await db.query('SELECT 1 FROM user_google_links WHERE google_sub = $1', [g.sub])).length) return GOOGLE_TAKEN(true);
-      if ((await db.query('SELECT 1 FROM users WHERE lower(email) = lower($1)', [email])).length) return GOOGLE_EMAIL_TAKEN();
+      if ((await db.query('SELECT 1 FROM user_google_links WHERE google_sub = ?', [g.sub])).length) return GOOGLE_TAKEN(true);
+      if ((await db.query('SELECT 1 FROM users WHERE lower(email) = lower(?)', [email])).length) return GOOGLE_EMAIL_TAKEN();
       return null;
     };
     const before = await conflict();
@@ -90,23 +90,30 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
     for (let attempt = 0; attempt < USERNAME_ATTEMPTS; attempt++) {
       // 已經有人用的、以本體開頭的帳號名稱（不用 LIKE：底線在 LIKE 裡是萬用字元）
       const taken = new Set(
-        (await db.query<{ username_key: string }>('SELECT username_key FROM users WHERE left(username_key, char_length($1)) = $1', [base.toLowerCase()])).map((r) => r.username_key),
+        (await db.query<{ username_key: string }>('SELECT username_key FROM users WHERE substr(username_key, 1, length(?)) = ?', [base.toLowerCase(), base.toLowerCase()])).map(
+          (r) => r.username_key,
+        ),
       );
       // 本體加 2～9999 全被用掉（幾乎不會發生）：本體加 4 位亂數
       const username = pickUsername(base, taken) ?? `${base}${randomInt(1000, 10000)}`;
+      const userId = newUserId();
       try {
-        const row = await db.transaction(async (tx) => {
-          const rows = await tx.query<UserRow>(
-            `INSERT INTO users (id, username, username_key, password_hash, email, email_verified, is_parent, is_teacher, created_at, last_login)
-             VALUES ($1, $2, $3, NULL, $4, true, $5, $6, $7::timestamptz, $7::timestamptz) RETURNING *`,
-            [newUserId(), username, username.toLowerCase(), email, body.parent, body.teacher, t],
-          );
-          await tx.query('INSERT INTO user_google_links (google_sub, user_id, email, linked_at) VALUES ($1, $2, $3, $4::timestamptz)', [g.sub, rows[0].id, email, t]);
-          return rows[0];
-        });
+        // 用 db.batch 確保新增帳號與綁定 Google 一起成功或一起復原
+        await db.batch([
+          {
+            sql: `INSERT INTO users (id, username, username_key, password_hash, email, email_verified, is_parent, is_teacher, created_at, last_login)
+                  VALUES (?, ?, ?, NULL, ?, 1, ?, ?, ?, ?)`,
+            params: [userId, username, username.toLowerCase(), email, body.parent, body.teacher, t, t],
+          },
+          {
+            sql: 'INSERT INTO user_google_links (google_sub, user_id, email, linked_at) VALUES (?, ?, ?, ?)',
+            params: [g.sub, userId, email, t],
+          },
+        ]);
+        const row = (await db.query<UserRow>('SELECT * FROM users WHERE id = ?', [userId]))[0];
         return c.json<UserSessionResponse>({ token: await deps.issueUserToken(row.id), user: userInfo(row) });
       } catch (err) {
-        if ((err as { code?: string }).code !== '23505') throw err;
+        if (!isUniqueViolation(err)) throw err;
         // 同時有人用了同一個 email 或 Google：回報；只是帳號名稱被搶先用了：換一個再試
         const other = await conflict();
         if (other) throw other;
@@ -126,11 +133,11 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
     const g = await deps.verifyGoogleToken(body.idToken);
     // 已經綁在自己身上：更新 email 就好；綁在別人身上：不更新（WHERE 擋掉），再查一次回 409
     await db.query(
-      `INSERT INTO user_google_links (google_sub, user_id, email, linked_at) VALUES ($1, $2, $3, $4::timestamptz)
-       ON CONFLICT (google_sub) DO UPDATE SET email = EXCLUDED.email WHERE user_google_links.user_id = EXCLUDED.user_id`,
+      `INSERT INTO user_google_links (google_sub, user_id, email, linked_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (google_sub) DO UPDATE SET email = excluded.email WHERE user_google_links.user_id = excluded.user_id`,
       [g.sub, userId, g.email, now().toISOString()],
     );
-    const owner = (await db.query<{ user_id: string }>('SELECT user_id FROM user_google_links WHERE google_sub = $1', [g.sub]))[0];
+    const owner = (await db.query<{ user_id: string }>('SELECT user_id FROM user_google_links WHERE google_sub = ?', [g.sub]))[0];
     if (owner?.user_id !== userId) throw GOOGLE_TAKEN(false);
     return c.json(await linksOf(userId));
   });
@@ -138,17 +145,22 @@ export function registerUserGoogleRoutes(app: Hono, deps: UserGoogleRouteDeps): 
   app.delete('/api/users/me/google/:sub', async (c) => {
     const { userId } = await deps.authenticateUser(c);
     const sub = c.req.param('sub');
-    // 先鎖帳號列再數綁定：同時解除兩個 Google、或同時設定密碼時，不會兩邊都以為「還有別的登入方式」
-    const result = await db.transaction(async (tx) => {
-      const me = (await tx.query<{ password_hash: string | null }>('SELECT password_hash FROM users WHERE id = $1 FOR UPDATE', [userId]))[0];
-      const links = await tx.query<{ google_sub: string }>('SELECT google_sub FROM user_google_links WHERE user_id = $1', [userId]);
-      if (!links.some((l) => l.google_sub === sub)) return 'missing' as const;
-      if (me && me.password_hash === null && links.length <= 1) return 'last' as const;
-      await tx.query('DELETE FROM user_google_links WHERE user_id = $1 AND google_sub = $2', [userId, sub]);
-      return 'removed' as const;
-    });
-    if (result === 'missing') throw new ApiError(404, 'no_google', '找不到這個 Google 綁定');
-    if (result === 'last') throw new ApiError(409, 'last_login_method', '這是這個帳號唯一的登入方式：請先設定密碼，再解除這個 Google');
+    // 單一原子 DELETE 檢查「已有密碼」或「還有超過 1 個 Google 綁定」，避免並發解除最後一個登入方式
+    const deleted = await db.query<{ google_sub: string }>(
+      `DELETE FROM user_google_links
+       WHERE user_id = ? AND google_sub = ?
+         AND (
+           (SELECT password_hash FROM users WHERE id = ?) IS NOT NULL
+           OR (SELECT count(*) FROM user_google_links WHERE user_id = ?) > 1
+         )
+       RETURNING google_sub`,
+      [userId, sub, userId, userId],
+    );
+    if (!deleted.length) {
+      const links = await db.query<{ google_sub: string }>('SELECT google_sub FROM user_google_links WHERE user_id = ?', [userId]);
+      if (!links.some((l) => l.google_sub === sub)) throw new ApiError(404, 'no_google', '找不到這個 Google 綁定');
+      throw new ApiError(409, 'last_login_method', '這是這個帳號唯一的登入方式：請先設定密碼，再解除這個 Google');
+    }
     return c.json(await linksOf(userId));
   });
 }

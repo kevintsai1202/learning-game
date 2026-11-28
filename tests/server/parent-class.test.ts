@@ -161,27 +161,33 @@ describe('老師只能移出自己班上的學生', () => {
     const { call } = makeClient(db);
     const s = await classWithGifts(call);
     const other = await createRoom(call, '二年二班');
-    // 模擬真正的 PostgreSQL 的時間窗：交易讀完班級、鎖到帳號之前，家長讓他退出、又加入了別的班級
+    // 模擬交易時間窗：交易讀完班級、結清禮物時，家長讓他退出、又加入了別的班級
     const racingTx = (tx: Queryable) =>
       ({
         query: async (sql: string, params?: unknown[]) => {
-          if (sql.includes('FROM accounts WHERE id = ANY') && sql.includes('FOR UPDATE')) {
+          if (sql.includes('FROM accounts WHERE id = ?')) {
             // 多班級：成員資格在 class_members（退出原本的班級、加入別的班級）
-            await tx.query('DELETE FROM class_members WHERE account_id = $1 AND room_code = $2', [s.up.account.id, s.room.code]);
+            await tx.query('DELETE FROM class_members WHERE account_id = ? AND room_code = ?', [s.up.account.id, s.room.code]);
             await tx.query(
-              "INSERT INTO class_members (account_id, room_code, nickname, nickname_key, joined_at) VALUES ($1, $2, '安安', '安安', now()) ON CONFLICT DO NOTHING",
+              "INSERT INTO class_members (account_id, room_code, nickname, nickname_key, joined_at) VALUES (?, ?, '安安', '安安', datetime('now')) ON CONFLICT DO NOTHING",
               [s.up.account.id, other.code],
             );
           }
           return tx.query(sql, params);
         },
       }) as Queryable;
-    const racing: Db = { query: db.query.bind(db), close: db.close.bind(db), transaction: (fn) => db.transaction((tx) => fn(racingTx(tx))) };
+    const racing: Db = {
+      dialect: 'sqlite',
+      query: db.query.bind(db),
+      batch: db.batch.bind(db),
+      close: db.close.bind(db),
+      transaction: (fn) => db.transaction((tx) => fn(racingTx(tx))),
+    };
     expect(await removeMemberWithRefunds(racing, s.up.account.id, s.room.code, new Date())).toBeNull();
     // 整個交易撤銷：兩份禮物還是 pending，帳號的班級與孩子密碼都還在
     const gifts = await db.query<{ status: string }>("SELECT status FROM gifts WHERE id IN ('gift-an-to-mei', 'gift-mei-to-an')");
     expect(gifts.map((g) => g.status)).toEqual(['pending', 'pending']);
-    const acc = await db.query<{ room_code: string; pin_hash: string | null }>('SELECT room_code, pin_hash FROM class_members WHERE account_id = $1', [s.up.account.id]);
+    const acc = await db.query<{ room_code: string; pin_hash: string | null }>('SELECT room_code, pin_hash FROM class_members WHERE account_id = ?', [s.up.account.id]);
     expect(acc.map((m) => m.room_code)).toEqual([s.room.code]);
     expect(acc[0].pin_hash).not.toBeNull();
   });
@@ -192,14 +198,13 @@ describe('退出前殘留的禮物（只算目前班級的）', () => {
     const { call } = makeClient(db);
     const s = await classWithGifts(call);
     expect((await call('POST', `/api/parent/kids/${s.up.account.id}/leave-class`, {}, s.mom.token)).status).toBe(200);
-    // 模擬真正的 PostgreSQL 上的時間窗：退出的交易掃完禮物、還沒鎖帳號時，同學剛好送出一份（退款時漏掉、留在 pending）；
-    // 另一份是他送出的、對方之後才處理的結果
+    // 模擬退出的交易掃完禮物時同學剛好送出一份（退款時漏掉、留在 pending）；另一份是他送出的、對方之後才處理的結果
     const t = new Date().toISOString();
     await db.query(
       `INSERT INTO gifts (id, room_code, from_id, to_id, from_nickname, to_nickname, item_id, price, status, sender_seen, created_at, resolved_at)
-       VALUES ('gift-late', $1, $2, $3, '小美', '安安', $4, $5, 'pending', false, $6::timestamptz, NULL),
-              ('gift-old-result', $1, $3, $2, '安安', '小美', $4, $5, 'declined', false, $6::timestamptz, $6::timestamptz)`,
-      [s.room.code, s.mei.account.id, s.up.account.id, STICKER, STICKER_PRICE, t],
+       VALUES ('gift-late', ?, ?, ?, '小美', '安安', ?, ?, 'pending', 0, ?, NULL),
+              ('gift-old-result', ?, ?, ?, '安安', '小美', ?, ?, 'declined', 0, ?, ?)`,
+      [s.room.code, s.mei.account.id, s.up.account.id, STICKER, STICKER_PRICE, t, s.room.code, s.up.account.id, s.mei.account.id, STICKER, STICKER_PRICE, t, t],
     );
     const other = await createRoom(call, '二年二班');
     expect((await call('POST', '/api/join', { code: other.code, nickname: '安安', pin: '1234' }, s.up.token)).status).toBe(200);

@@ -15,5 +15,5 @@
     "resolveJsonModule": true,
     "noEmit": true
   },
-  "include": ["src", "tests", "server"]
+  "include": ["src", "tests", "server", "worker-configuration.d.ts"]
 }

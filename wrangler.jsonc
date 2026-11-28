@@ -1,0 +1,49 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "learning-island",
+  "main": "server/worker.ts",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/ws", "/healthz"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "learning-island-db",
+      "database_id": "85b7b694-5467-4b51-8288-827d2b3370d1",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REALTIME_HUB",
+        "class_name": "RealtimeHubDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RealtimeHubDO"]
+    }
+  ],
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "routes": [
+    {
+      "pattern": "learning-island.aibidding.tw",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://learning-island.aibidding.tw,https://kevintsai1202.github.io",
+    "LLM_BASE_URL": "https://api.meta.ai/v1",
+    "LLM_MODEL": "muse-spark-1.3-contributor",
+    "LLM_REASONING_EFFORT": "low"
+  }
+}

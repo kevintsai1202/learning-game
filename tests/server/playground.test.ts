@@ -7,7 +7,8 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoom, makeClient, openTestDb, resetDb } from './helpers';
-import { migrate, openDb, type Db } from '../../server/db';
+import { migrate, parseJson, type Db } from '../../server/db';
+import { openDb } from '../../server/sqliteNode';
 import { flagsOf } from '../../server/classes';
 import { Hub, type HubConn } from '../../server/hub';
 import { clientMessage, type ServerMessage } from '../../src/online/realtime';
@@ -19,18 +20,16 @@ const EMPTY: Playground = [null, null, null, null];
 /** 老師還沒設定過的班級：先放好的 4 座（使用者 2026-10-12） */
 const DEFAULT: Playground = ['carousel', 'seesaw', 'swingset', 'trampoline'];
 
-describe('資料表第 14 版', () => {
-  it('v13 → v14：班級多一欄遊樂場，既有班級是 null；可以存', async () => {
+describe('資料表 playground 欄位', () => {
+  it('班級初始遊樂場為 null；可以寫入並讀回 JSON', async () => {
     const d = await openDb({});
     try {
-      await migrate(d, { upTo: 13 });
-      await d.query("INSERT INTO rooms (code, name, teacher_hash, created_at) VALUES ('888888', '二年八班', 'h', now())");
       await migrate(d);
+      await d.query("INSERT INTO rooms (code, name, teacher_hash, created_at) VALUES ('888888', '二年八班', 'h', datetime('now'))");
       expect((await d.query("SELECT playground FROM rooms WHERE code = '888888'"))[0].playground).toBeNull();
-      await d.query("UPDATE rooms SET playground = $1::jsonb WHERE code = '888888'", [JSON.stringify(PG)]);
-      expect((await d.query("SELECT playground FROM rooms WHERE code = '888888'"))[0].playground).toEqual(PG);
-      expect((await d.query('SELECT max(version)::int AS v FROM schema_migrations'))[0].v).toBeGreaterThanOrEqual(14);
-      await migrate(d);
+      await d.query("UPDATE rooms SET playground = ? WHERE code = '888888'", [JSON.stringify(PG)]);
+      expect(parseJson((await d.query("SELECT playground FROM rooms WHERE code = '888888'"))[0].playground)).toEqual(PG);
+      expect((await d.query<{ v: number }>('SELECT max(version) AS v FROM schema_migrations'))[0].v).toBeGreaterThanOrEqual(14);
     } finally {
       await d.close();
     }

@@ -6,7 +6,7 @@
  * 改密碼（設定密碼）與刪除帳號改用綁定的 Google 再確認一次身分。
  */
 import type { Context, Hono } from 'hono';
-import type { Db } from './db';
+import { asBool, isUniqueViolation, type Db } from './db';
 import { ApiError, readBody } from './http';
 import { hashSecret, newUserId, userLockKey, verifySecret, type LoginLimiter } from './auth';
 import {
@@ -39,11 +39,11 @@ export interface UserRow {
   /** 密碼雜湊；用 Google 註冊、還沒設定密碼的帳號是 null */
   password_hash: string | null;
   email: string | null;
-  email_verified: boolean;
-  is_parent: boolean;
-  is_teacher: boolean;
-  created_at: Date;
-  last_login: Date | null;
+  email_verified: boolean | number;
+  is_parent: boolean | number;
+  is_teacher: boolean | number;
+  created_at: Date | string;
+  last_login: Date | string | null;
 }
 
 /** 大人帳號路由需要的東西（由 app.ts 傳進來，和其他路由共用同一份鎖定與流量限制） */
@@ -77,16 +77,16 @@ interface Proof {
   idToken?: string;
 }
 
-/** 回給本人的帳號資料 */
+/** 回給本人的帳號資料（正規化 SQLite 整數布林欄位） */
 export function userInfo(row: UserRow): UserInfo {
   return {
     id: row.id,
     username: row.username,
     email: row.email,
-    emailVerified: row.email_verified,
+    emailVerified: asBool(row.email_verified),
     hasPassword: row.password_hash !== null,
-    parent: row.is_parent,
-    teacher: row.is_teacher,
+    parent: asBool(row.is_parent),
+    teacher: asBool(row.is_teacher),
   };
 }
 
@@ -100,7 +100,7 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
   /** 讀權杖對應的帳號；帳號已經不存在回 401 */
   const loadMe = async (c: Context): Promise<{ row: UserRow; hash: string }> => {
     const who = await deps.authenticateUser(c);
-    const row = (await db.query<UserRow>('SELECT * FROM users WHERE id = $1', [who.userId]))[0];
+    const row = (await db.query<UserRow>('SELECT * FROM users WHERE id = ?', [who.userId]))[0];
     if (!row) throw new ApiError(401, 'unauthorized', '請重新登入');
     return { row, hash: who.hash };
   };
@@ -114,7 +114,7 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
   const reauth = async (row: UserRow, proof: Proof, wrongPassword: string): Promise<void> => {
     if (proof.idToken !== undefined) {
       const g = await deps.verifyGoogleToken(proof.idToken);
-      const linked = await db.query('SELECT 1 FROM user_google_links WHERE google_sub = $1 AND user_id = $2', [g.sub, row.id]);
+      const linked = await db.query('SELECT 1 FROM user_google_links WHERE google_sub = ? AND user_id = ?', [g.sub, row.id]);
       if (!linked.length) throw new ApiError(401, 'bad_google', '這個 Google 帳號沒有綁定這個知識島帳號，請換一個 Google 帳號');
       return;
     }
@@ -139,20 +139,21 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
     if (!mail.ok) throw new ApiError(400, 'bad_email', mail.reason);
     if (!body.parent && !body.teacher) throw new ApiError(400, 'no_role', '請勾選「家長」或「老師」（可以兩個都勾）');
 
-    const taken = await db.query('SELECT 1 FROM users WHERE username_key = $1', [name.key]);
+    const taken = await db.query('SELECT 1 FROM users WHERE username_key = ?', [name.key]);
     if (taken.length) throw new ApiError(409, 'username_taken', '這個帳號名稱已經有人用了，換一個吧');
-    if ((await db.query('SELECT 1 FROM users WHERE lower(email) = lower($1)', [mail.email])).length) throw EMAIL_TAKEN();
+    if ((await db.query('SELECT 1 FROM users WHERE lower(email) = lower(?)', [mail.email])).length) throw EMAIL_TAKEN();
     let rows: UserRow[];
     try {
+      const t = now().toISOString();
       rows = await db.query<UserRow>(
         `INSERT INTO users (id, username, username_key, password_hash, email, is_parent, is_teacher, created_at, last_login)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $8::timestamptz) RETURNING *`,
-        [newUserId(), name.username, name.key, await hashSecret(body.password), mail.email, body.parent, body.teacher, now().toISOString()],
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        [newUserId(), name.username, name.key, await hashSecret(body.password), mail.email, body.parent, body.teacher, t, t],
       );
     } catch (err) {
       // 兩個人同時註冊同一個帳號名稱或 email：唯一鍵衝突，查是哪一個
-      if ((err as { code?: string }).code === '23505') {
-        if ((await db.query('SELECT 1 FROM users WHERE username_key = $1', [name.key])).length) throw new ApiError(409, 'username_taken', '這個帳號名稱已經有人用了，換一個吧');
+      if (isUniqueViolation(err)) {
+        if ((await db.query('SELECT 1 FROM users WHERE username_key = ?', [name.key])).length) throw new ApiError(409, 'username_taken', '這個帳號名稱已經有人用了，換一個吧');
         throw EMAIL_TAKEN();
       }
       throw err;
@@ -169,14 +170,14 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
     const body = await readBody(c, userLoginRequest);
     const key = lockKey(body.username);
     deps.assertNotLocked(key);
-    const row = (await db.query<UserRow>('SELECT * FROM users WHERE username_key = $1', [body.username.trim().toLowerCase()]))[0];
+    const row = (await db.query<UserRow>('SELECT * FROM users WHERE username_key = ?', [body.username.trim().toLowerCase()]))[0];
     // 沒有這個帳號、密碼錯、帳號沒有密碼（用 Google 註冊的）都回同一個錯誤，不透露帳號名稱存不存在
     if (!row || row.password_hash === null || !(await verifySecret(body.password, row.password_hash))) {
       limiter.fail(key);
       throw new ApiError(401, 'bad_login', '帳號名稱或密碼不對');
     }
     limiter.reset(key);
-    await db.query('UPDATE users SET last_login = $2::timestamptz WHERE id = $1', [row.id, now().toISOString()]);
+    await db.query('UPDATE users SET last_login = ? WHERE id = ?', [now().toISOString(), row.id]);
     return c.json<UserSessionResponse>({ token: await deps.issueUserToken(row.id), user: userInfo(row) });
   });
 
@@ -188,18 +189,18 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
   app.patch('/api/users/me', async (c) => {
     const { row } = await loadMe(c);
     const body = await readBody(c, userPatchRequest);
-    const parent = body.parent ?? row.is_parent;
-    const teacher = body.teacher ?? row.is_teacher;
+    const parent = body.parent ?? asBool(row.is_parent);
+    const teacher = body.teacher ?? asBool(row.is_teacher);
     if (!parent && !teacher) throw new ApiError(400, 'no_role', '家長、老師至少要保留一個身分');
     let email = row.email;
-    let verified = row.email_verified;
+    let verified = asBool(row.email_verified);
     /** 換了信箱（不分大小寫比較）：要重新驗證、寄驗證信到新的信箱 */
     let changed = false;
     if (body.email !== undefined) {
       const mail = checkEmail(body.email);
       if (!mail.ok) throw new ApiError(400, 'bad_email', mail.reason);
       if (mail.email.toLowerCase() !== (row.email ?? '').toLowerCase()) {
-        if ((await db.query('SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2', [mail.email, row.id])).length) throw EMAIL_TAKEN();
+        if ((await db.query('SELECT 1 FROM users WHERE lower(email) = lower(?) AND id <> ?', [mail.email, row.id])).length) throw EMAIL_TAKEN();
         changed = true;
         verified = false;
       }
@@ -208,10 +209,16 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
     }
     let rows: UserRow[];
     try {
-      rows = await db.query<UserRow>('UPDATE users SET is_parent = $2, is_teacher = $3, email = $4, email_verified = $5 WHERE id = $1 RETURNING *', [row.id, parent, teacher, email, verified]);
+      rows = await db.query<UserRow>('UPDATE users SET is_parent = ?, is_teacher = ?, email = ?, email_verified = ? WHERE id = ? RETURNING *', [
+        parent,
+        teacher,
+        email,
+        verified,
+        row.id,
+      ]);
     } catch (err) {
       // 同時有人註冊或改成同一個 email
-      if ((err as { code?: string }).code === '23505') throw EMAIL_TAKEN();
+      if (isUniqueViolation(err)) throw EMAIL_TAKEN();
       throw err;
     }
     const user = rows[0];
@@ -227,9 +234,9 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
     if (pwProblem) throw new ApiError(400, 'bad_password', pwProblem);
     // 目前的密碼也算登入嘗試：猜錯太多次一樣會鎖；沒有密碼的帳號（用 Google 註冊的）用綁定的 Google 確認身分
     await reauth(row, { password: body.current, idToken: body.idToken }, '目前的密碼不對');
-    await db.query('UPDATE users SET password_hash = $2 WHERE id = $1', [row.id, await hashSecret(body.next)]);
+    await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [await hashSecret(body.next), row.id]);
     // 舊密碼可能外流：其他裝置的登入一律失效，這台保留
-    await db.query('DELETE FROM tokens WHERE user_id = $1 AND token_hash <> $2', [row.id, hash]);
+    await db.query('DELETE FROM tokens WHERE user_id = ? AND token_hash <> ?', [row.id, hash]);
     return c.json({ ok: true });
   });
 
@@ -242,15 +249,15 @@ export function registerUserRoutes(app: Hono, deps: UserRouteDeps): void {
     const { row } = await loadMe(c);
     const body = await readBody(c, deleteAccountRequest);
     await reauth(row, body, '密碼不對');
-    const classes = await db.query('SELECT 1 FROM rooms WHERE owner_id = $1 LIMIT 1', [row.id]);
+    const classes = await db.query('SELECT 1 FROM rooms WHERE owner_id = ? LIMIT 1', [row.id]);
     if (classes.length) throw new ApiError(409, 'has_classes', '這個帳號還有班級，要先移除班級才能刪除帳號（不然班上同學的角色會跟著不見）');
     const events: Events = { profiles: [], gifts: [] };
     const kidIds = await db.transaction(async (tx) => {
-      // 名下所有角色和所有班級結清禮物（沒有班級的角色沒有待收的禮物，結清不做事；多班級起不看舊的 room_code 欄位）
-      const kids = await tx.query<{ id: string }>('SELECT id FROM accounts WHERE parent_id = $1', [row.id]);
+      // 名下所有角色和所有班級結清禮物（沒有班級的角色沒有待收的禮物，結清不做事）
+      const kids = await tx.query<{ id: string }>('SELECT id FROM accounts WHERE parent_id = ?', [row.id]);
       await settlePendingGifts(tx, kids.map((k) => k.id), now(), events, { includeOutgoing: true });
       // 名下的角色、權杖跟著刪（外鍵 CASCADE）
-      await tx.query('DELETE FROM users WHERE id = $1', [row.id]);
+      await tx.query('DELETE FROM users WHERE id = ?', [row.id]);
       return kids.map((k) => k.id);
     });
     emitExcept(deps, events, new Set(kidIds));

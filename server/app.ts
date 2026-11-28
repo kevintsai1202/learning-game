@@ -1,17 +1,16 @@
 /**
  * 班級伺服器的 HTTP 路由（Hono）。createApp 不開網路埠，測試直接用 app.request() 呼叫。
- * 介面規格見 docs/plans/online.md 第 10 節。
+ * 介面規格見 docs/plans/online.md 第 10 節；已重構為 Cloudflare D1 / SQLite 相容語法與樂觀鎖。
  */
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
-import type { Db, Queryable } from './db';
+import { asBool, inClause, isUniqueViolation, parseJson, type Db, type Queryable } from './db';
 import { ApiError, readBody, type Identity } from './http';
 import { LoginLimiter, RateLimiter, checkNickname, hashSecret, newAccountId, newRoomCode, newToken, tokenHash, verifySecret } from './auth';
 import type { GoogleConfig, GoogleIdentity } from './google';
 import { isClassLogin, lookupClassroomToken, lookupToken, type TokenVia } from './tokens';
 import { emitGiftEvents, registerGiftRoutes, removeMemberWithRefunds } from './gifts';
-import { registerStatic } from './static';
 import { registerUserRoutes } from './users';
 import { registerParentRoutes } from './parents';
 import { registerRewardRoutes } from './rewards';
@@ -65,14 +64,20 @@ export interface AppOptions {
   allowedOrigins?: string[];
   /** 同一個 IP 每分鐘最多幾次登入類請求（建立房間、加入、登入） */
   floodLimit?: number;
-  /** 某個帳號目前是否在線上（P2 的即時連線提供；沒有時一律 false） */
-  isOnline?: (accountId: string) => boolean;
+  /** 可選：外部共用的登入鎖定器（Workers isolate 快取用） */
+  limiter?: LoginLimiter;
+  /** 可選：外部共用的 IP 流量限制器（Workers isolate 快取用） */
+  flood?: RateLimiter;
+  /** 某個帳號目前是否在線上（支援同步或 DO RPC 非同步；沒有時一律 false） */
+  isOnline?: (accountId: string) => boolean | Promise<boolean>;
   /**
    * 某個帳號在哪裡（島嶼互訪 I1，即時中樞提供；老師的成員表用）：哪一種島＋建築，離線是 null。
-   * roomCode 是老師看的那一班：孩子在別班的班級島時回 otherClass（多班級，不寫是哪一班）
+   * roomCode 是老師看的那一班：孩子在別班的班級島時回 otherClass
    */
-  whereOf?: (accountId: string, roomCode: string) => MemberSummary['where'];
-  /** 某個帳號的存檔在伺服器端改變了：即時中樞更新別人看到的外觀，並通知他自己的裝置同步（帶上新的存檔，中樞不必再查資料庫） */
+  whereOf?: (accountId: string, roomCode: string) => MemberSummary['where'] | Promise<MemberSummary['where']>;
+  /** 批次查詢多個帳號的在線與所在位置（減少 Cloudflare DO RPC 往返次數） */
+  whereMany?: (accountIds: string[], roomCode: string) => Promise<Record<string, MemberSummary['where']>>;
+  /** 某個帳號的存檔在伺服器端改變了：即時中樞更新別人看到的外觀，並通知他自己的裝置同步 */
   onProfileChanged?: (accountId: string, rev: number, profile: Profile) => void;
   /** 老師改了房間的聊天、送禮開關 */
   onRoomChanged?: (roomCode: string, flags: RoomFlags) => void;
@@ -82,7 +87,7 @@ export interface AppOptions {
   onClassChanged?: (accountId: string) => void;
   /**
    * 某位孩子要被踢下線（刪除角色、老師重設密碼），reason 會顯示給孩子；給了 via 就只踢那種權杖來源的連線，
-   * 再給 roomCode 就只踢用那一班代碼登入的連線（多班級：重設某一班的密碼不影響另一班的平板）
+   * 再給 roomCode 就只踢用那一班代碼登入的連線
    */
   onKick?: (accountId: string, reason: string, via?: TokenVia, roomCode?: string) => void;
   /**
@@ -98,8 +103,6 @@ export interface AppOptions {
   google?: GoogleConfig | null;
   /** 寄信（驗證 email、忘記密碼；server/mail.ts 的 createMailer）；沒有時停用寄信 */
   mailer?: Mailer;
-  /** 前端建置產物（dist/）的目錄：設定時伺服器同時提供前端（Zeabur 的 Docker 映像檔）；沒設定時不提供 */
-  staticDir?: string;
   /** 老師 AI 出題的出題器（server/ai.ts 的 generatorFromEnv）；沒有時不開 AI 出題 */
   ai?: QuestionGenerator | null;
   /** 每位老師每天最多用 AI 出幾題（測試可以調小）；預設 AI_DAILY_QUESTIONS */
@@ -108,8 +111,10 @@ export interface AppOptions {
   aiAnalysisDaily?: AnalysisLimits;
   /** 營運者監控（docs/plans/admin.md）：允許登入的 Google email（ADMIN_EMAILS 解析後，小寫）；空的或沒給就關掉監控 */
   adminEmails?: readonly string[];
-  /** 現在連著即時中樞的人數（監控頁的「現在線上」；main.ts 由 hub.stats() 提供） */
-  liveStats?: () => { kids: number; teachers: number };
+  /** 現在連著即時中樞的人數（監控頁的「現在線上」；支援同步或 DO RPC 非同步） */
+  liveStats?: () => { kids: number; teachers: number } | Promise<{ kids: number; teachers: number }>;
+  /** Workers 背景非同步工作註冊（ctx.waitUntil） */
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
 /** 權杖有效天數 */
@@ -118,22 +123,24 @@ const TOKEN_DAYS = 180;
 export const LEFT_CLASS_REASON = '老師把你移出班級了，進度都還在';
 /** 房間名稱最多幾個字 */
 const ROOM_NAME_MAX = 20;
+/** 樂觀鎖更新存檔的最大重試次數 */
+const MAX_REV_RETRIES = 5;
 
 /** 資料表 accounts 的一列 */
 export interface AccountRow {
   id: string;
-  /** 舊欄位（多班級之前的班級）：第 10 版起不再讀也不再寫，班級在 class_members */
+  /** 舊欄位（多班級之前的班級）：不再讀也不再寫，班級在 class_members */
   room_code: string | null;
   /** 家長帳號；純班級角色（孩子用代碼自己加入的）是 null */
   parent_id: string | null;
   /** 舊欄位（多班級之前的班上暱稱）：只當角色的備用名字，各班的暱稱在 class_members */
   nickname: string;
-  /** 舊欄位（多班級之前的孩子密碼）：第 10 版起不再讀也不再寫，各班的密碼在 class_members */
+  /** 舊欄位（多班級之前的孩子密碼）：不再讀也不再寫，各班的密碼在 class_members */
   pin_hash: string | null;
   profile: Profile;
   rev: number;
-  created_at: Date;
-  last_seen: Date;
+  created_at: Date | string;
+  last_seen: Date | string;
 }
 
 /** 資料表 rooms 的一列 */
@@ -147,21 +154,60 @@ interface RoomRow {
   join_open: boolean;
   chat_open: boolean;
   gifts_open: boolean;
-  /** 老師設定的班級教材版本；null 是沒有統一（第 8 版新增） */
+  /** 老師設定的班級教材版本；null 是沒有統一 */
   curriculum: CurriculumChoice | null;
-  /** 教室密碼的雜湊（L3，第 11 版新增）；null 是老師還沒設定，學校平板不能解鎖 */
+  /** 教室密碼的雜湊（L3）；null 是老師還沒設定，學校平板不能解鎖 */
   class_password_hash: string | null;
-  /** 班級島的遊樂場（第 14 版；null 是老師還沒設定過，用預設的 4 座） */
+  /** 班級島的遊樂場（null 是老師還沒設定過，用預設的 4 座） */
   playground: unknown;
-  /** 班級內容（班級題庫等）的版本號（第 15 版） */
+  /** 班級內容（班級題庫等）的版本號 */
   content_rev: number;
 }
 
+/** 資料庫 rooms 原始列結構 */
+interface RawRoomRow {
+  code: string;
+  name: string;
+  teacher_hash: string | null;
+  owner_id: string | null;
+  join_open: boolean | number;
+  chat_open: boolean | number;
+  gifts_open: boolean | number;
+  curriculum: string | CurriculumChoice | null;
+  class_password_hash: string | null;
+  playground: string | unknown;
+  content_rev: number;
+}
+
+/** 正規化 rooms 資料列（將 SQLite 0/1 與 JSON 字串轉為標準型別） */
+function normalizeRoom(r: RawRoomRow): RoomRow {
+  return {
+    code: r.code,
+    name: r.name,
+    teacher_hash: r.teacher_hash,
+    owner_id: r.owner_id,
+    join_open: asBool(r.join_open),
+    chat_open: asBool(r.chat_open),
+    gifts_open: asBool(r.gifts_open),
+    curriculum: r.curriculum ? parseJson<CurriculumChoice>(r.curriculum) : null,
+    class_password_hash: r.class_password_hash,
+    playground: r.playground ? parseJson<unknown>(r.playground) : null,
+    content_rev: r.content_rev ?? 0,
+  };
+}
+
+/** 正規化 accounts 資料列（將 profile JSON 字串轉為物件） */
+function normalizeAccount(r: Omit<AccountRow, 'profile'> & { profile: string | Profile }): AccountRow {
+  return { ...r, profile: parseJson<Profile>(r.profile) };
+}
+
 /**
- * 請求來源的 IP：Zeabur 前面有反向代理，取 X-Forwarded-For 的最後一個（代理加上的）；
+ * 請求來源的 IP：Cloudflare Workers 優先取 CF-Connecting-IP，其次 X-Forwarded-For 的最後一個；
  * 直接連線時用 socket 位址。只用來擋大量請求，不用來鎖帳號。
  */
 function clientIp(c: Context): string {
+  const cfIp = c.req.header('cf-connecting-ip');
+  if (cfIp) return cfIp.trim();
   const xff = c.req.header('x-forwarded-for');
   if (xff) return xff.split(',').pop()!.trim();
   const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
@@ -190,8 +236,8 @@ export function createApp(opts: AppOptions) {
   const { db } = opts;
   const now = opts.now ?? (() => new Date());
   const nowMs = () => now().getTime();
-  const limiter = new LoginLimiter(nowMs);
-  const flood = new RateLimiter(nowMs, opts.floodLimit ?? 300);
+  const limiter = opts.limiter ?? new LoginLimiter(nowMs);
+  const flood = opts.flood ?? new RateLimiter(nowMs, opts.floodLimit ?? 300);
   const allowed = new Set(opts.allowedOrigins ?? []);
   const isOnline = opts.isOnline ?? (() => false);
   const mailer = opts.mailer ?? createMailer({}).mailer;
@@ -214,7 +260,7 @@ export function createApp(opts: AppOptions) {
     // 教室權杖 8 小時、營運者監控的 admin 權杖 8 小時（不綁班級、角色或大人帳號），其他 180 天
     const life = who.kind === 'classroom' ? CLASSROOM_HOURS * 3600 * 1000 : who.kind === 'admin' ? ADMIN_TOKEN_HOURS * 3600 * 1000 : TOKEN_DAYS * 24 * 3600 * 1000;
     const expiresAt = new Date(nowMs() + life).toISOString();
-    await q.query('INSERT INTO tokens (token_hash, kind, room_code, account_id, user_id, via, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)', [
+    await q.query('INSERT INTO tokens (token_hash, kind, room_code, account_id, user_id, via, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)', [
       tokenHash(token),
       who.kind,
       who.kind === 'user' || who.kind === 'admin' ? null : who.roomCode,
@@ -268,9 +314,9 @@ export function createApp(opts: AppOptions) {
 
   /** 讀房間；不存在回 404 */
   const loadRoom = async (q: Queryable, code: string): Promise<RoomRow> => {
-    const room = (await q.query<RoomRow>('SELECT * FROM rooms WHERE code = $1', [code]))[0];
-    if (!room) throw new ApiError(404, 'no_room', '找不到這個房間代碼');
-    return room;
+    const raw = (await q.query<RawRoomRow>('SELECT * FROM rooms WHERE code = ?', [code]))[0];
+    if (!raw) throw new ApiError(404, 'no_room', '找不到這個房間代碼');
+    return normalizeRoom(raw);
   };
 
   /**
@@ -347,7 +393,7 @@ export function createApp(opts: AppOptions) {
   });
 
   // ---------- Email 驗證與忘記密碼（A3） ----------
-  registerEmailRoutes(app, { db, now, mailer, allowedOrigins: allowed, limiter, checkFlood, authenticateUser });
+  registerEmailRoutes(app, { db, now, mailer, allowedOrigins: allowed, limiter, checkFlood, authenticateUser, waitUntil: opts.waitUntil });
 
   // ---------- Google 快速登入綁大人帳號（A4） ----------
   registerUserGoogleRoutes(app, {
@@ -381,27 +427,27 @@ export function createApp(opts: AppOptions) {
   /** 驗證老師：大人權杖＋老師身分；只有家長身分回 403 */
   const authenticateTeacher = async (c: Context): Promise<string> => {
     const { userId } = await authenticateUser(c);
-    const row = (await db.query<{ is_teacher: boolean }>('SELECT is_teacher FROM users WHERE id = $1', [userId]))[0];
+    const row = (await db.query<{ is_teacher: boolean | number }>('SELECT is_teacher FROM users WHERE id = ?', [userId]))[0];
     if (!row) throw new ApiError(401, 'unauthorized', '請重新登入');
-    if (!row.is_teacher) throw new ApiError(403, 'not_teacher', '這個帳號沒有老師身分，請先在帳號設定加上「老師」');
+    if (!asBool(row.is_teacher)) throw new ApiError(403, 'not_teacher', '這個帳號沒有老師身分，請先在帳號設定加上「老師」');
     return userId;
   };
 
   /** 讀老師自己的班級；別人的班級和不存在的代碼一樣回 404（不透露代碼存在） */
   const loadOwnRoom = async (q: Queryable, code: string, ownerId: string): Promise<RoomRow> => {
-    const room = (await q.query<RoomRow>('SELECT * FROM rooms WHERE code = $1 AND owner_id = $2', [code, ownerId]))[0];
-    if (!room) throw new ApiError(404, 'no_room', '找不到這個班級');
-    return room;
+    const raw = (await q.query<RawRoomRow>('SELECT * FROM rooms WHERE code = ? AND owner_id = ?', [code, ownerId]))[0];
+    if (!raw) throw new ApiError(404, 'no_room', '找不到這個班級');
+    return normalizeRoom(raw);
   };
 
   app.get('/api/teacher/rooms', async (c) => {
     const owner = await authenticateTeacher(c);
-    const rows = await db.query<RoomRow & { members: number }>(
-      `SELECT r.*, (SELECT count(*)::int FROM class_members m WHERE m.room_code = r.code) AS members
-       FROM rooms r WHERE r.owner_id = $1 ORDER BY r.created_at, r.code`,
+    const rows = await db.query<RawRoomRow & { members: number }>(
+      `SELECT r.*, (SELECT count(*) FROM class_members m WHERE m.room_code = r.code) AS members
+       FROM rooms r WHERE r.owner_id = ? ORDER BY r.created_at, r.code`,
       [owner],
     );
-    return c.json<TeacherRoomsResponse>({ rooms: rows.map((r) => ({ ...roomSettings(r), members: r.members })) });
+    return c.json<TeacherRoomsResponse>({ rooms: rows.map((r) => ({ ...roomSettings(normalizeRoom(r)), members: Number(r.members) })) });
   });
 
   app.post('/api/teacher/rooms', async (c) => {
@@ -411,11 +457,11 @@ export function createApp(opts: AppOptions) {
     if (!name || [...name].length > ROOM_NAME_MAX) throw new ApiError(400, 'bad_name', `班級名稱要 1～${ROOM_NAME_MAX} 個字`);
     // 代碼撞到既有班級就重抽
     for (let i = 0; i < 20; i++) {
-      const rows = await db.query<RoomRow>(
-        'INSERT INTO rooms (code, name, owner_id, created_at) VALUES ($1, $2, $3, $4::timestamptz) ON CONFLICT (code) DO NOTHING RETURNING *',
+      const rows = await db.query<RawRoomRow>(
+        'INSERT INTO rooms (code, name, owner_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT (code) DO NOTHING RETURNING *',
         [newRoomCode(), name, owner, now().toISOString()],
       );
-      if (rows.length) return c.json({ room: roomSettings(rows[0]) });
+      if (rows.length) return c.json({ room: roomSettings(normalizeRoom(rows[0])) });
     }
     throw new Error('班級代碼產生失敗');
   });
@@ -424,25 +470,32 @@ export function createApp(opts: AppOptions) {
     const owner = await authenticateTeacher(c);
     const room = await loadOwnRoom(db, c.req.param('code'), owner);
     // 這一班的成員：暱稱與密碼是這一班的（多班級，各班各自的）；加入時間是加入這一班的時間
-    const rows = await db.query<AccountRow & { member_nickname: string; member_pin: string | null; joined_at: Date }>(
+    const rows = await db.query<Omit<AccountRow, 'profile'> & { profile: string | Profile; member_nickname: string; member_pin: string | null; joined_at: Date | string }>(
       `SELECT a.*, m.nickname AS member_nickname, m.pin_hash AS member_pin, m.joined_at
-       FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = $1 ORDER BY m.joined_at, m.nickname`,
+       FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = ? ORDER BY m.joined_at, m.nickname`,
       [room.code],
     );
-    const members: MemberSummary[] = rows.map((a) => ({
-      id: a.id,
-      nickname: a.member_nickname,
-      coins: a.profile.coins,
-      stars: Object.values(a.profile.bestStars).reduce((s, v) => s + v, 0),
-      wrongCount: Object.keys(a.profile.wrongBook).length,
-      sessions: a.profile.history.length,
-      createdAt: new Date(a.joined_at).toISOString(),
-      lastSeen: new Date(a.last_seen).toISOString(),
-      online: isOnline(a.id),
-      where: opts.whereOf?.(a.id, room.code) ?? null,
-      hasPin: a.member_pin !== null,
-      hasParent: a.parent_id !== null,
-    }));
+    const ids = rows.map((a) => a.id);
+    const whereMap = opts.whereMany && ids.length ? await opts.whereMany(ids, room.code) : null;
+    const onlineFlags = whereMap ? ids.map((id) => whereMap[id] !== null) : await Promise.all(ids.map((id) => isOnline(id)));
+    const whereList = whereMap ? ids.map((id) => whereMap[id] ?? null) : await Promise.all(ids.map((id) => opts.whereOf?.(id, room.code) ?? null));
+    const members: MemberSummary[] = rows.map((raw, idx) => {
+      const profile = parseJson<Profile>(raw.profile);
+      return {
+        id: raw.id,
+        nickname: raw.member_nickname,
+        coins: profile.coins,
+        stars: Object.values(profile.bestStars).reduce((s, v) => s + v, 0),
+        wrongCount: Object.keys(profile.wrongBook).length,
+        sessions: profile.history.length,
+        createdAt: new Date(raw.joined_at).toISOString(),
+        lastSeen: new Date(raw.last_seen).toISOString(),
+        online: onlineFlags[idx],
+        where: whereList[idx],
+        hasPin: raw.member_pin !== null,
+        hasParent: raw.parent_id !== null,
+      };
+    });
     return c.json<TeacherRoomResponse>({ room: roomSettings(room), members });
   });
 
@@ -453,29 +506,40 @@ export function createApp(opts: AppOptions) {
     // 班級名稱：規則和建立班級相同
     const name = body.name === undefined ? null : body.name.trim();
     if (name !== null && (!name || [...name].length > ROOM_NAME_MAX)) throw new ApiError(400, 'bad_name', `班級名稱要 1～${ROOM_NAME_MAX} 個字`);
-    // curriculum：沒給是不變，null 是取消統一（COALESCE 分不出這兩種，另外用 $5 標記有沒有給）
+    // curriculum：沒給是不變，null 是取消統一（COALESCE 分不出這兩種，另外用旗標標記有沒有給）
     const setCurriculum = body.curriculum !== undefined;
     // 教室密碼（L3）：只存雜湊；沒給是不變
     const passwordHash = body.classPassword === undefined ? null : await hashSecret(body.classPassword);
     // 遊樂場（docs/plans/playground.md）：沒給是不變
     const playground = body.playground === undefined ? null : JSON.stringify(body.playground);
-    const rows = await db.query<RoomRow>(
-      `UPDATE rooms SET join_open = COALESCE($2, join_open), chat_open = COALESCE($3, chat_open), gifts_open = COALESCE($4, gifts_open),
-              curriculum = CASE WHEN $5 THEN $6::jsonb ELSE curriculum END, name = COALESCE($7, name), class_password_hash = COALESCE($8, class_password_hash),
-              playground = COALESCE($9::jsonb, playground)
-       WHERE code = $1 RETURNING *`,
-      [room.code, body.joinOpen ?? null, body.chatOpen ?? null, body.giftsOpen ?? null, setCurriculum, body.curriculum ? JSON.stringify(body.curriculum) : null, name, passwordHash, playground],
+    const rows = await db.query<RawRoomRow>(
+      `UPDATE rooms SET join_open = COALESCE(?, join_open), chat_open = COALESCE(?, chat_open), gifts_open = COALESCE(?, gifts_open),
+              curriculum = CASE WHEN ? THEN ? ELSE curriculum END, name = COALESCE(?, name), class_password_hash = COALESCE(?, class_password_hash),
+              playground = COALESCE(?, playground)
+       WHERE code = ? RETURNING *`,
+      [
+        body.joinOpen ?? null,
+        body.chatOpen ?? null,
+        body.giftsOpen ?? null,
+        setCurriculum,
+        body.curriculum ? JSON.stringify(body.curriculum) : null,
+        name,
+        passwordHash,
+        playground,
+        room.code,
+      ],
     );
+    const updated = normalizeRoom(rows[0]);
     if (passwordHash !== null) {
       // 舊的教室密碼可能被別人知道了：教室權杖與平板上孩子的權杖全部失效，平板要重新輸入；鎖定紀錄一併清掉
       const kicked = await revokeClassroomTokens(db, room.code);
       limiter.reset(`classroom:${room.code}`);
       for (const id of kicked) opts.onKick?.(id, '老師換了教室密碼，請老師重新輸入', 'tablet', room.code);
     }
-    opts.onRoomChanged?.(room.code, { chatOpen: rows[0].chat_open, giftsOpen: rows[0].gifts_open, playground: playgroundOf(rows[0].playground) });
+    opts.onRoomChanged?.(room.code, { chatOpen: updated.chat_open, giftsOpen: updated.gifts_open, playground: playgroundOf(updated.playground) });
     // 班級版本或名稱變了：線上的孩子重新同步，拿到新的班級版本與名稱
     if (setCurriculum || (name !== null && name !== room.name)) opts.onRoomContent?.(room.code);
-    return c.json({ room: roomSettings(rows[0]) });
+    return c.json({ room: roomSettings(updated) });
   });
 
   app.post('/api/teacher/rooms/:code/members/:id/pin', async (c) => {
@@ -484,10 +548,10 @@ export function createApp(opts: AppOptions) {
     const body = await readBody(c, resetPinRequest);
     const pinHash = await hashSecret(body.pin);
     // 密碼是這一班的（多班級：各班各自的密碼）
-    const rows = await db.query<{ nickname_key: string }>('UPDATE class_members SET pin_hash = $3 WHERE account_id = $1 AND room_code = $2 RETURNING nickname_key', [
+    const rows = await db.query<{ nickname_key: string }>('UPDATE class_members SET pin_hash = ? WHERE account_id = ? AND room_code = ? RETURNING nickname_key', [
+      pinHash,
       c.req.param('id'),
       room.code,
-      pinHash,
     ]);
     if (!rows.length) throw new ApiError(404, 'no_member', '找不到這位成員');
     // 舊密碼可能被別人知道了：用這一班代碼登入的裝置一併失效；家長裝置與用別班代碼登入的不受影響
@@ -503,8 +567,8 @@ export function createApp(opts: AppOptions) {
     const owner = await authenticateTeacher(c);
     const room = await loadOwnRoom(db, c.req.param('code'), owner);
     const member = (
-      await db.query<{ id: string; parent_id: string | null; nickname: string; profile: Profile }>(
-        'SELECT a.id, a.parent_id, m.nickname, a.profile FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = $1 AND m.account_id = $2',
+      await db.query<{ id: string; parent_id: string | null; nickname: string; profile: string | Profile }>(
+        'SELECT a.id, a.parent_id, m.nickname, a.profile FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = ? AND m.account_id = ?',
         [room.code, c.req.param('id')],
       )
     )[0];
@@ -513,17 +577,15 @@ export function createApp(opts: AppOptions) {
     const code = newToken();
     const t = now();
     const expiresAt = new Date(t.getTime() + CLAIM_DAYS * 24 * 3600 * 1000).toISOString();
-    await db.transaction(async (tx) => {
-      await tx.query('DELETE FROM claim_codes WHERE account_id = $1', [member.id]);
-      await tx.query('INSERT INTO claim_codes (code_hash, account_id, room_code, expires_at, created_at) VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz)', [
-        tokenHash(code),
-        member.id,
-        room.code,
-        expiresAt,
-        t.toISOString(),
-      ]);
-    });
-    return c.json<ClaimIssueResponse>({ code, expiresAt, kid: { nickname: member.nickname, avatar: member.profile.avatar } });
+    await db.batch([
+      { sql: 'DELETE FROM claim_codes WHERE account_id = ?', params: [member.id] },
+      {
+        sql: 'INSERT INTO claim_codes (code_hash, account_id, room_code, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+        params: [tokenHash(code), member.id, room.code, expiresAt, t.toISOString()],
+      },
+    ]);
+    const profile = parseJson<Profile>(member.profile);
+    return c.json<ClaimIssueResponse>({ code, expiresAt, kid: { nickname: member.nickname, avatar: profile.avatar } });
   });
 
   app.delete('/api/teacher/rooms/:code/members/:id', async (c) => {
@@ -550,7 +612,11 @@ export function createApp(opts: AppOptions) {
   };
 
   /** 平板名單上的一位孩子：這一班的暱稱與角色的外觀 */
-  const classroomMember = (row: { id: string; nickname: string; profile: Profile }): ClassroomMember => ({ id: row.id, nickname: row.nickname, avatar: row.profile.avatar });
+  const classroomMember = (row: { id: string; nickname: string; profile: string | Profile }): ClassroomMember => ({
+    id: row.id,
+    nickname: row.nickname,
+    avatar: parseJson<Profile>(row.profile).avatar,
+  });
 
   // 老師輸入教室密碼：對了拿到 8 小時的教室權杖。錯 5 次鎖 5 分鐘（和孩子登入同一套）；還沒設定密碼不算猜錯
   app.post('/api/class/:code/unlock', async (c) => {
@@ -572,8 +638,8 @@ export function createApp(opts: AppOptions) {
   // 班上名單：這一班每位孩子的暱稱與外觀（認人用，不含學習資料）
   app.get('/api/class/members', async (c) => {
     const room = await authenticateClassroom(c);
-    const rows = await db.query<{ id: string; nickname: string; profile: Profile }>(
-      'SELECT a.id, m.nickname, a.profile FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = $1 ORDER BY m.joined_at, m.nickname',
+    const rows = await db.query<{ id: string; nickname: string; profile: string | Profile }>(
+      'SELECT a.id, m.nickname, a.profile FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = ? ORDER BY m.joined_at, m.nickname',
       [room.code],
     );
     return c.json<ClassroomMembersResponse>({ room: { code: room.code, name: room.name }, joinOpen: room.join_open, members: rows.map(classroomMember) });
@@ -583,12 +649,13 @@ export function createApp(opts: AppOptions) {
   app.post('/api/class/members/:id/device', async (c) => {
     const room = await authenticateClassroom(c);
     const rows = await db.query<AccountRow & { member_nickname: string }>(
-      'SELECT a.*, m.nickname AS member_nickname FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = $1 AND m.account_id = $2',
+      'SELECT a.*, m.nickname AS member_nickname FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = ? AND m.account_id = ?',
       [room.code, c.req.param('id')],
     );
     if (!rows.length) throw new ApiError(404, 'no_member', '找不到這位孩子');
-    await db.query('UPDATE accounts SET last_seen = $2::timestamptz WHERE id = $1', [rows[0].id, now().toISOString()]);
-    return c.json(await sessionResponse(rows[0], 'tablet', { nickname: rows[0].member_nickname, loginRoom: room.code }));
+    const acc = normalizeAccount(rows[0]);
+    await db.query('UPDATE accounts SET last_seen = ? WHERE id = ?', [now().toISOString(), acc.id]);
+    return c.json(await sessionResponse(acc, 'tablet', { nickname: rows[0].member_nickname, loginRoom: room.code }));
   });
 
   // 老師在平板上新增學生：沒有家長、沒有密碼、只在這一班（之後家長用連結卡接手，L4）。老師關掉「允許加入」就不能建
@@ -601,25 +668,22 @@ export function createApp(opts: AppOptions) {
     const profile = addProfile(createEmptySave(), { name: nick.nickname, avatar: body.avatar }, now()).profiles[0];
     const id = newAccountId();
     const t = now().toISOString();
+    const taken = await db.query('SELECT 1 FROM class_members WHERE room_code = ? AND nickname_key = ?', [room.code, nick.key]);
+    if (taken.length) throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
     try {
-      await db.transaction(async (tx) => {
-        const taken = await tx.query('SELECT 1 FROM class_members WHERE room_code = $1 AND nickname_key = $2', [room.code, nick.key]);
-        if (taken.length) throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
-        await tx.query(
-          `INSERT INTO accounts (id, room_code, nickname, nickname_key, pin_hash, profile, rev, created_at, last_seen)
-           VALUES ($1, NULL, $2, $3, NULL, $4::jsonb, 1, $5::timestamptz, $5::timestamptz)`,
-          [id, nick.nickname, nick.key, JSON.stringify(profile), t],
-        );
-        await tx.query('INSERT INTO class_members (account_id, room_code, nickname, nickname_key, pin_hash, joined_at) VALUES ($1, $2, $3, $4, NULL, $5::timestamptz)', [
-          id,
-          room.code,
-          nick.nickname,
-          nick.key,
-          t,
-        ]);
-      });
+      await db.batch([
+        {
+          sql: `INSERT INTO accounts (id, room_code, nickname, nickname_key, pin_hash, profile, rev, created_at, last_seen)
+                VALUES (?, NULL, ?, ?, NULL, ?, 1, ?, ?)`,
+          params: [id, nick.nickname, nick.key, JSON.stringify(profile), t, t],
+        },
+        {
+          sql: 'INSERT INTO class_members (account_id, room_code, nickname, nickname_key, pin_hash, joined_at) VALUES (?, ?, ?, ?, NULL, ?)',
+          params: [id, room.code, nick.nickname, nick.key, t],
+        },
+      ]);
     } catch (err) {
-      if ((err as { code?: string }).code === '23505') throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
+      if (isUniqueViolation(err)) throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
       throw err;
     }
     return c.json<ClassroomCreateResponse>({ member: { id, nickname: nick.nickname, avatar: body.avatar } });
@@ -630,9 +694,7 @@ export function createApp(opts: AppOptions) {
   /**
    * 已有的雲端角色加入一個班級（帶孩子權杖加入、家長掃 QR code 加入共用；多班級，docs/plans/multi-class.md）：
    * 新增一筆成員資格（這一班的暱稱與孩子密碼），存檔裡的名字不改（角色的名字；班上顯示這一班的暱稱）。
-   * pin 是 null 時不設密碼（家長加入；孩子要用班級代碼登入時老師再設）。已經是這一班的成員 409 already_member，
-   * 已經有 MAX_CLASSES 個班級 409 too_many_classes（鎖住帳號後再數一次：兩台裝置同時加入也不會超過）。
-   * 加入後通知即時中樞讓那個帳號重新上線（拿新的班級與朋友）。回傳帳號與班級
+   * pin 是 null 時不設密碼（家長加入；孩子要用班級代碼登入時老師再設）。
    */
   const joinExisting = async (accountId: string, code: string, nickname: string, pin: string | null): Promise<{ row: AccountRow; room: RoomRow; nickname: string }> => {
     const room = await loadRoom(db, code);
@@ -642,25 +704,33 @@ export function createApp(opts: AppOptions) {
     const pinHash = pin === null ? null : await hashSecret(pin);
     const t = now().toISOString();
     const row = await db.transaction(async (tx) => {
-      const account = (await tx.query<AccountRow>('SELECT * FROM accounts WHERE id = $1 FOR UPDATE', [accountId]))[0];
-      if (!account) throw new ApiError(401, 'unauthorized', '請重新登入');
-      // 鎖住之後再數：兩台裝置同時加入時，上限與重複加入都算得準
-      const mine = await tx.query<{ room_code: string }>('SELECT room_code FROM class_members WHERE account_id = $1', [account.id]);
+      const rawAccount = (await tx.query<AccountRow>('SELECT * FROM accounts WHERE id = ?', [accountId]))[0];
+      if (!rawAccount) throw new ApiError(401, 'unauthorized', '請重新登入');
+      const account = normalizeAccount(rawAccount);
+      const mine = await tx.query<{ room_code: string }>('SELECT room_code FROM class_members WHERE account_id = ?', [account.id]);
       if (mine.some((m) => m.room_code === room.code)) throw new ApiError(409, 'already_member', '已經在這個班級裡了');
       if (mine.length >= MAX_CLASSES) throw new ApiError(409, 'too_many_classes', `一個孩子最多加入 ${MAX_CLASSES} 個班級，要先退出其中一個`);
-      const taken = await tx.query('SELECT 1 FROM class_members WHERE room_code = $1 AND nickname_key = $2', [room.code, nick.key]);
+      const taken = await tx.query('SELECT 1 FROM class_members WHERE room_code = ? AND nickname_key = ?', [room.code, nick.key]);
       if (taken.length) throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
       try {
-        await tx.query(
-          'INSERT INTO class_members (account_id, room_code, nickname, nickname_key, pin_hash, joined_at) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)',
-          [account.id, room.code, nick.nickname, nick.key, pinHash, t],
-        );
+        await tx.query('INSERT INTO class_members (account_id, room_code, nickname, nickname_key, pin_hash, joined_at) VALUES (?, ?, ?, ?, ?, ?)', [
+          account.id,
+          room.code,
+          nick.nickname,
+          nick.key,
+          pinHash,
+          t,
+        ]);
       } catch (err) {
-        // 兩個人同時用同一個暱稱加入：唯一鍵衝突
-        if ((err as { code?: string }).code === '23505') throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
+        if (isUniqueViolation(err)) {
+          const dup = await tx.query('SELECT 1 FROM class_members WHERE account_id = ? AND room_code = ?', [account.id, room.code]);
+          if (dup.length) throw new ApiError(409, 'already_member', '已經在這個班級裡了');
+          throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
+        }
         throw err;
       }
-      return (await tx.query<AccountRow>('UPDATE accounts SET last_seen = $2::timestamptz WHERE id = $1 RETURNING *', [account.id, t]))[0];
+      const updated = (await tx.query<AccountRow>('UPDATE accounts SET last_seen = ? WHERE id = ? RETURNING *', [t, account.id]))[0];
+      return normalizeAccount(updated);
     });
     opts.onClassChanged?.(row.id);
     return { row, room, nickname: nick.nickname };
@@ -668,13 +738,13 @@ export function createApp(opts: AppOptions) {
 
   /**
    * 帶孩子權杖加入班級：孩子自己設密碼；裝置沿用原本的權杖。
-   * 沒有家長帳號、已經有班級的角色要加入第二個班級：回 409 need_parent，請家長用家長帳號掃 QR code（使用者決定，multi-class.md 第 8 節第 3 點）
+   * 沒有家長帳號、已經有班級的角色要加入第二個班級：回 409 need_parent，請家長用家長帳號掃 QR code
    */
   const attachToClass = async (c: Context) => {
     const who = await authenticateKidAny(c);
     const body = await readBody(c, attachClassRequest);
     if (who.rooms.length) {
-      const owner = (await db.query<{ parent_id: string | null }>('SELECT parent_id FROM accounts WHERE id = $1', [who.accountId]))[0];
+      const owner = (await db.query<{ parent_id: string | null }>('SELECT parent_id FROM accounts WHERE id = ?', [who.accountId]))[0];
       if (!owner?.parent_id) throw new ApiError(409, 'need_parent', '要加入第二個班級，請家長用家長帳號掃老師給的 QR code');
     }
     const { row, room, nickname } = await joinExisting(who.accountId, body.code, body.nickname, body.pin);
@@ -703,29 +773,28 @@ export function createApp(opts: AppOptions) {
       profile = addProfile(createEmptySave(), { name: nick.nickname, avatar: body.avatar! }, now()).profiles[0];
     }
 
-    const taken = await db.query('SELECT 1 FROM class_members WHERE room_code = $1 AND nickname_key = $2', [room.code, nick.key]);
+    const taken = await db.query('SELECT 1 FROM class_members WHERE room_code = ? AND nickname_key = ?', [room.code, nick.key]);
     if (taken.length) throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
     const id = newAccountId();
     const t = now().toISOString();
     const pinHash = await hashSecret(body.pin);
     let account: AccountRow;
     try {
-      // 新的純班級角色：帳號本身不記班級（舊欄位留空），成員資格記在 class_members
-      account = await db.transaction(async (tx) => {
-        const rows = await tx.query<AccountRow>(
-          `INSERT INTO accounts (id, room_code, nickname, nickname_key, pin_hash, profile, rev, created_at, last_seen)
-           VALUES ($1, NULL, $2, $3, NULL, $4::jsonb, 1, $5::timestamptz, $5::timestamptz) RETURNING *`,
-          [id, nick.nickname, nick.key, JSON.stringify(profile), t],
-        );
-        await tx.query(
-          'INSERT INTO class_members (account_id, room_code, nickname, nickname_key, pin_hash, joined_at) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)',
-          [id, room.code, nick.nickname, nick.key, pinHash, t],
-        );
-        return rows[0];
-      });
+      // 使用 db.batch 確保建立帳號與加入班級一起成功或一起復原
+      await db.batch([
+        {
+          sql: `INSERT INTO accounts (id, room_code, nickname, nickname_key, pin_hash, profile, rev, created_at, last_seen)
+                VALUES (?, NULL, ?, ?, NULL, ?, 1, ?, ?)`,
+          params: [id, nick.nickname, nick.key, JSON.stringify(profile), t, t],
+        },
+        {
+          sql: 'INSERT INTO class_members (account_id, room_code, nickname, nickname_key, pin_hash, joined_at) VALUES (?, ?, ?, ?, ?, ?)',
+          params: [id, room.code, nick.nickname, nick.key, pinHash, t],
+        },
+      ]);
+      account = normalizeAccount((await db.query<AccountRow>('SELECT * FROM accounts WHERE id = ?', [id]))[0]);
     } catch (err) {
-      // 兩個人同時用同一個暱稱加入：唯一鍵衝突
-      if ((err as { code?: string }).code === '23505') throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
+      if (isUniqueViolation(err)) throw new ApiError(409, 'nickname_taken', '這個暱稱已經有人用了，換一個吧');
       throw err;
     }
     return c.json(await sessionResponse(account, 'class', { nickname: nick.nickname, loginRoom: room.code }));
@@ -738,43 +807,43 @@ export function createApp(opts: AppOptions) {
     const key = `kid:${body.code}:${nick.ok ? nick.key : body.nickname}`;
     assertNotLocked(key);
     // 找這一班的成員（暱稱與密碼是這一班的；多班級）
-    const account = nick.ok
+    const rawAccount = nick.ok
       ? (
           await db.query<AccountRow & { member_nickname: string; member_pin: string | null }>(
             `SELECT a.*, m.nickname AS member_nickname, m.pin_hash AS member_pin
-             FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = $1 AND m.nickname_key = $2`,
+             FROM class_members m JOIN accounts a ON a.id = m.account_id WHERE m.room_code = ? AND m.nickname_key = ?`,
             [body.code, nick.key],
           )
         )[0]
       : undefined;
-    // 家長用家長帳號幫他加入、還沒有密碼：直接說清楚（使用者決定：登入畫面不能設密碼，被試出來也沒有風險；
-    // 密碼只在加入時自己設，或由老師在管理頁設），不算猜錯
-    if (account && !account.member_pin) throw new ApiError(401, 'no_pin', '還沒有設定班級密碼，請老師在管理頁幫你設定');
-    if (!account || !(await verifySecret(body.pin, account.member_pin!))) {
+    // 家長用家長帳號幫他加入、還沒有密碼：直接說清楚，不算猜錯
+    if (rawAccount && !rawAccount.member_pin) throw new ApiError(401, 'no_pin', '還沒有設定班級密碼，請老師在管理頁幫你設定');
+    if (!rawAccount || !(await verifySecret(body.pin, rawAccount.member_pin!))) {
       limiter.fail(key);
       throw new ApiError(401, 'bad_login', '房間代碼、暱稱或密碼不對');
     }
     limiter.reset(key);
-    await db.query('UPDATE accounts SET last_seen = $2::timestamptz WHERE id = $1', [account.id, now().toISOString()]);
-    return c.json(await sessionResponse(account, 'class', { nickname: account.member_nickname, loginRoom: body.code }));
+    const account = normalizeAccount(rawAccount);
+    await db.query('UPDATE accounts SET last_seen = ? WHERE id = ?', [now().toISOString(), account.id]);
+    return c.json(await sessionResponse(account, 'class', { nickname: rawAccount.member_nickname, loginRoom: body.code }));
   });
 
   app.post('/api/logout', async (c) => {
     const m = /^Bearer (.+)$/.exec(c.req.header('authorization') ?? '');
-    if (m) await db.query('DELETE FROM tokens WHERE token_hash = $1', [tokenHash(m[1])]);
+    if (m) await db.query('DELETE FROM tokens WHERE token_hash = ?', [tokenHash(m[1])]);
     return c.json({ ok: true });
   });
 
   app.get('/api/me', async (c) => {
     const who = await authenticateKidAny(c);
-    const account = (await db.query<AccountRow>('SELECT * FROM accounts WHERE id = $1', [who.accountId]))[0];
-    if (!account) throw new ApiError(401, 'unauthorized', '請重新登入');
+    const raw = (await db.query<AccountRow>('SELECT * FROM accounts WHERE id = ?', [who.accountId]))[0];
+    if (!raw) throw new ApiError(401, 'unauthorized', '請重新登入');
+    const account = normalizeAccount(raw);
     const classes = await classesOf(db, account.id);
     return c.json({
       account: { id: account.id, nickname: classes.rooms[0]?.nickname ?? account.profile.name },
       profile: account.profile,
       rev: account.rev,
-      // room 是第一個班級（給舊版網頁），rooms 是所有班級（多班級）
       ...classes,
       /** 有沒有家長帳號（有的話被移出班級時進度留著） */
       owned: account.parent_id !== null,
@@ -785,53 +854,80 @@ export function createApp(opts: AppOptions) {
     const who = await authenticateKidAny(c);
     const body = await readBody(c, opsRequest);
     const t = now();
+    const iso = t.toISOString();
     const result = await db.transaction<Omit<OpsResponse, 'room' | 'rooms'> & { changed: boolean }>(async (tx) => {
-      // 鎖住這個帳號的那一列，同時來的請求排隊套用
-      const row = (await tx.query<AccountRow>('SELECT * FROM accounts WHERE id = $1 FOR UPDATE', [who.accountId]))[0];
-      if (!row) throw new ApiError(401, 'unauthorized', '請重新登入');
-      let profile = row.profile;
-      let changed = false;
-      const rejected: OpsResponse['rejected'] = [];
-      for (const raw of body.ops) {
-        const op = parseOp(raw);
-        if (!op) {
-          const id = (raw as { id?: unknown } | null)?.id;
-          if (typeof id === 'string') rejected.push({ id, reason: '格式不符' });
-          continue;
+      // 以 rev 樂觀鎖重試：並發請求同時送操作時，衝突的一方重讀最新存檔再重算
+      for (let attempt = 0; attempt < MAX_REV_RETRIES; attempt++) {
+        const rawRow = (await tx.query<AccountRow>('SELECT * FROM accounts WHERE id = ?', [who.accountId]))[0];
+        if (!rawRow) throw new ApiError(401, 'unauthorized', '請重新登入');
+        const row = normalizeAccount(rawRow);
+        let profile = row.profile;
+        let changed = false;
+        const rejected: OpsResponse['rejected'] = [];
+        const newApplied: { opId: string; reason: string | null }[] = [];
+
+        const parsedOps = body.ops.map((raw) => ({ raw, op: parseOp(raw) }));
+        const validIds = parsedOps.map((x) => x.op?.id).filter((id): id is string => !!id);
+        const seenMap = new Map<string, string | null>();
+        if (validIds.length) {
+          const inc = inClause(validIds);
+          const seenRows = await tx.query<{ op_id: string; rejected_reason: string | null }>(
+            `SELECT op_id, rejected_reason FROM applied_ops WHERE account_id = ? AND op_id IN (${inc.sql})`,
+            [row.id, ...inc.params],
+          );
+          for (const s of seenRows) seenMap.set(s.op_id, s.rejected_reason);
         }
-        // 套用過的（含被拒絕的）不再套用；被拒絕的照樣回報拒絕，裝置重送也不會之後才成功
-        const seen = (await tx.query<{ rejected_reason: string | null }>('SELECT rejected_reason FROM applied_ops WHERE account_id = $1 AND op_id = $2', [row.id, op.id]))[0];
-        if (seen) {
-          if (seen.rejected_reason) rejected.push({ id: op.id, reason: seen.rejected_reason });
-          continue;
+
+        for (const { raw, op } of parsedOps) {
+          if (!op) {
+            const id = (raw as { id?: unknown } | null)?.id;
+            if (typeof id === 'string') rejected.push({ id, reason: '格式不符' });
+            continue;
+          }
+          // 套用過的（含被拒絕的）不再套用；被拒絕的照樣回報拒絕，裝置重送也不會之後才成功
+          if (seenMap.has(op.id)) {
+            const reason = seenMap.get(op.id);
+            if (reason) rejected.push({ id: op.id, reason });
+            continue;
+          }
+          seenMap.set(op.id, null);
+          const r = applyOp(profile, op, t);
+          if (r.ok) {
+            profile = r.profile;
+            changed = true;
+          } else {
+            rejected.push({ id: op.id, reason: r.reason });
+          }
+          newApplied.push({ opId: op.id, reason: r.ok ? null : r.reason });
         }
-        const r = applyOp(profile, op, t);
-        if (r.ok) {
-          profile = r.profile;
-          changed = true;
-        } else {
-          rejected.push({ id: op.id, reason: r.reason });
+
+        /** 一次多列寫入去重紀錄，減少 D1 往返次數且避免巢狀鎖定 */
+        const saveApplied = async () => {
+          if (!newApplied.length) return;
+          const placeholders = newApplied.map(() => '(?, ?, ?, ?)').join(', ');
+          const params = newApplied.flatMap((a) => [row.id, a.opId, a.reason, iso]);
+          await tx.query(`INSERT OR IGNORE INTO applied_ops (account_id, op_id, rejected_reason, applied_at) VALUES ${placeholders}`, params);
+        };
+
+        if (changed) {
+          const updated = await tx.query<{ rev: number }>(
+            'UPDATE accounts SET profile = ?, rev = rev + 1, last_seen = ? WHERE id = ? AND rev = ? RETURNING rev',
+            [JSON.stringify(profile), iso, row.id, row.rev],
+          );
+          if (!updated.length) continue;
+          await saveApplied();
+          return { profile, rev: updated[0].rev, rejected, changed: true };
         }
-        await tx.query('INSERT INTO applied_ops (account_id, op_id, rejected_reason, applied_at) VALUES ($1, $2, $3, $4::timestamptz)', [
-          row.id,
-          op.id,
-          r.ok ? null : r.reason,
-          t.toISOString(),
-        ]);
+
+        await saveApplied();
+        const touched = await tx.query<{ rev: number }>('UPDATE accounts SET last_seen = ? WHERE id = ? RETURNING rev', [iso, row.id]);
+        return { profile, rev: touched[0]?.rev ?? row.rev, rejected, changed: false };
       }
-      // 存檔有變才升版本號；沒變（空批次或重送）只更新最後上線時間
-      const updated = changed
-        ? await tx.query<{ rev: number }>('UPDATE accounts SET profile = $2::jsonb, rev = rev + 1, last_seen = $3::timestamptz WHERE id = $1 RETURNING rev', [
-            row.id,
-            JSON.stringify(profile),
-            t.toISOString(),
-          ])
-        : await tx.query<{ rev: number }>('UPDATE accounts SET last_seen = $2::timestamptz WHERE id = $1 RETURNING rev', [row.id, t.toISOString()]);
-      return { profile, rev: updated[0].rev, rejected, changed };
+      throw new ApiError(409, 'conflict', '同步太頻繁，請稍後再試');
     });
     if (result.changed) opts.onProfileChanged?.(who.accountId!, result.rev, result.profile);
     const { changed: _changed, ...rest } = result;
-    // 班級跟著回應：在別台裝置加入、退出班級，或被老師移出時，這台裝置靠它更新本機（room 給舊版網頁）
+    // 班級跟著回應：在別台裝置加入、退出班級，或被老師移出時，這台裝置靠它更新本機
     return c.json<OpsResponse>({ ...rest, ...(await classesOf(db, who.accountId)) });
   });
 
@@ -849,6 +945,7 @@ export function createApp(opts: AppOptions) {
     generator: opts.ai ?? null,
     aiDailyQuestions: opts.aiDailyQuestions ?? AI_DAILY_QUESTIONS,
     onRoomContent: opts.onRoomContent,
+    waitUntil: opts.waitUntil,
   });
 
   // ---------- 學習報告的 AI 分析（docs/plans/learning-report.md） ----------
@@ -864,6 +961,7 @@ export function createApp(opts: AppOptions) {
     loadOwnRoom,
     generator: opts.ai ?? null,
     limits: opts.aiAnalysisDaily ?? ANALYSIS_DAILY,
+    waitUntil: opts.waitUntil,
   });
 
   // ---------- 營運者監控與匿名造訪計數（docs/plans/admin.md） ----------
@@ -877,9 +975,6 @@ export function createApp(opts: AppOptions) {
     checkFlood,
     liveStats: opts.liveStats,
   });
-
-  // ---------- 前端靜態檔（最後註冊，不蓋掉上面的路由） ----------
-  if (opts.staticDir) registerStatic(app, opts.staticDir);
 
   return app;
 }

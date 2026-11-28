@@ -8,10 +8,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { Context, Hono } from 'hono';
-import type { Db, Queryable } from './db';
+import { parseJson, type Db, type Queryable } from './db';
 import { ApiError, readBody } from './http';
 import type { QuestionGenerator } from './ai';
-import { createJobStore } from './aiJobs';
+import { createJobStore, type JobPeek } from './aiJobs';
 import { areaStats, classAreaStats, classWeakIndicators, weakIndicators, type IndicatorMap } from '../src/content/learningAreas';
 import {
   analysisFingerprint,
@@ -56,6 +56,8 @@ export interface AnalysisDeps {
   /** 出題器（AI）；null 是沒開 */
   generator: QuestionGenerator | null;
   limits: AnalysisLimits;
+  /** Workers 背景非同步工作註冊 */
+  waitUntil?: (p: Promise<unknown>) => void;
 }
 
 /** 班上一個孩子（暱稱與存檔） */
@@ -74,42 +76,44 @@ function taiwanDayStart(d: Date): string {
   return new Date(`${day}T00:00:00+08:00`).toISOString();
 }
 
-/** 刪掉 30 天前的分析結果（伺服器啟動時與每天執行一次） */
+/** 刪掉 30 天前的分析結果（伺服器啟動時與定期排程執行） */
 export async function pruneAiReports(db: Queryable, now: Date): Promise<void> {
   const cutoff = new Date(now.getTime() - REPORT_KEEP_DAYS * 24 * 3600 * 1000).toISOString();
-  await db.query('DELETE FROM ai_reports WHERE created_at < $1::timestamptz', [cutoff]);
+  await db.query('DELETE FROM ai_reports WHERE created_at < ?', [cutoff]);
 }
 
 export function registerAnalysisRoutes(app: Hono, deps: AnalysisDeps): void {
   const { db, now } = deps;
-  /** 進行中的分析工作（記憶體） */
-  const jobs = createJobStore<AnalysisResult>(now);
+  /** 進行中的分析工作（D1 / SQLite） */
+  const jobs = createJobStore<AnalysisResult>({ db, kind: 'analysis', now, waitUntil: deps.waitUntil });
 
   /** 班上的孩子（依加入順序） */
-  const membersOf = (code: string) =>
-    db.query<MemberRow>(
+  const membersOf = async (code: string): Promise<MemberRow[]> => {
+    const rows = await db.query<{ id: string; nickname: string; profile: string | Profile }>(
       `SELECT a.id, m.nickname, a.profile FROM class_members m JOIN accounts a ON a.id = m.account_id
-       WHERE m.room_code = $1 ORDER BY m.joined_at, m.nickname`,
+       WHERE m.room_code = ? ORDER BY m.joined_at, m.nickname`,
       [code],
     );
+    return rows.map((r) => ({ id: r.id, nickname: r.nickname, profile: parseJson<Profile>(r.profile) }));
+  };
   /** 一個孩子的指標統計（舊存檔可能沒有） */
   const indicatorsOf = (p: Profile): IndicatorMap => p.indicators ?? {};
 
   /** 找快取：同一種分析、同一個對象、指紋一樣的最新一筆 */
   const cached = async (kind: string, room: string | null, account: string | null, fingerprint: string): Promise<StoredResult | null> => {
-    const rows = await db.query<{ result: StoredResult }>(
-      `SELECT result FROM ai_reports WHERE kind = $1 AND fingerprint = $2
-         AND room_code IS NOT DISTINCT FROM $3 AND account_id IS NOT DISTINCT FROM $4
+    const rows = await db.query<{ result: string | StoredResult }>(
+      `SELECT result FROM ai_reports WHERE kind = ? AND fingerprint = ?
+         AND room_code IS ? AND account_id IS ?
        ORDER BY created_at DESC LIMIT 1`,
       [kind, fingerprint, room, account],
     );
-    return rows[0]?.result ?? null;
+    return rows[0] ? parseJson<StoredResult>(rows[0].result) : null;
   };
 
   /** 存一筆真的呼叫 AI 的結果 */
   const save = (input: AnalysisInput, ids: { room: string | null; account: string | null; user: string | null }, fingerprint: string, result: StoredResult) =>
     db.query(
-      'INSERT INTO ai_reports (id, kind, room_code, account_id, user_id, fingerprint, result, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::timestamptz)',
+      'INSERT INTO ai_reports (id, kind, room_code, account_id, user_id, fingerprint, result, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       [randomUUID(), input.kind, ids.room, ids.account, ids.user, fingerprint, JSON.stringify(result), now().toISOString()],
     );
 
@@ -126,7 +130,7 @@ export function registerAnalysisRoutes(app: Hono, deps: AnalysisDeps): void {
   const fromStored = (r: StoredResult, source: 'ai' | 'cache'): AnalysisResult => ('rules' in r ? { source: 'rules' } : { source, report: r });
 
   /** 回應查結果 */
-  const peek = (job: ReturnType<typeof jobs.take>, c: Context) => {
+  const peek = (job: JobPeek<AnalysisResult> | null, c: Context) => {
     if (!job) throw new ApiError(404, 'no_job', '找不到這次分析，請重新分析');
     if (job.status === 'running') return c.json<AnalysisJobStatus>({ status: 'running' });
     if (job.status === 'failed') return c.json<AnalysisJobStatus>({ status: 'failed', error: 'AI 分析失敗，請再試一次' });
@@ -178,11 +182,11 @@ export function registerAnalysisRoutes(app: Hono, deps: AnalysisDeps): void {
     const account = body.member ?? null;
     const fingerprint = analysisFingerprint(input);
     const hit = await cached(input.kind, room.code, account, fingerprint);
-    if (hit) return c.json({ job: jobs.start(owner, room.code, async () => fromStored(hit, 'cache')) });
-    if (jobs.running(owner) >= JOBS_PER_OWNER) throw new ApiError(429, 'ai_busy', '上一個分析還在跑，請等它跑完');
-    const used = (await db.query<{ n: number }>('SELECT count(*)::int AS n FROM ai_reports WHERE user_id = $1 AND created_at >= $2::timestamptz', [owner, taiwanDayStart(now())]))[0].n;
+    if (hit) return c.json({ job: await jobs.start(owner, room.code, async () => fromStored(hit, 'cache')) });
+    if ((await jobs.running(owner)) >= JOBS_PER_OWNER) throw new ApiError(429, 'ai_busy', '上一個分析還在跑，請等它跑完');
+    const used = Number((await db.query<{ n: number }>('SELECT count(*) AS n FROM ai_reports WHERE user_id = ? AND created_at >= ?', [owner, taiwanDayStart(now())]))[0].n);
     if (used >= deps.limits.teacher) throw new ApiError(429, 'ai_quota', `今天的 AI 分析次數（${deps.limits.teacher} 次）用完了，明天再試`);
-    const id = jobs.start(owner, room.code, async () => {
+    const id = await jobs.start(owner, room.code, async () => {
       const report = (await callAi(generator, input))!;
       await save(input, { room: room.code, account, user: owner }, fingerprint, report);
       return { source: 'ai', report };
@@ -193,7 +197,7 @@ export function registerAnalysisRoutes(app: Hono, deps: AnalysisDeps): void {
   app.get('/api/teacher/rooms/:code/ai-analysis/:job', async (c) => {
     const owner = await deps.authenticateTeacher(c);
     const room = await deps.loadOwnRoom(db, c.req.param('code'), owner);
-    return peek(jobs.take(c.req.param('job'), owner, room.code), c);
+    return peek(await jobs.take(c.req.param('job'), owner, room.code), c);
   });
 
   // ---------- 孩子（與家長） ----------
@@ -202,19 +206,20 @@ export function registerAnalysisRoutes(app: Hono, deps: AnalysisDeps): void {
     const accountId = await deps.authenticateKid(c);
     const generator = deps.generator;
     if (!generator) throw new ApiError(404, 'ai_off', '這台伺服器沒有開啟 AI');
-    const row = (await db.query<{ profile: Profile }>('SELECT profile FROM accounts WHERE id = $1', [accountId]))[0];
-    if (!row) throw new ApiError(401, 'unauthorized', '請重新登入');
-    const input: AnalysisInput = { kind: 'kid', student: studentInput({ indicators: indicatorsOf(row.profile), history: row.profile.history ?? [] }, now(), indicatorLabel) };
+    const raw = (await db.query<{ profile: string | Profile }>('SELECT profile FROM accounts WHERE id = ?', [accountId]))[0];
+    if (!raw) throw new ApiError(401, 'unauthorized', '請重新登入');
+    const profile = parseJson<Profile>(raw.profile);
+    const input: AnalysisInput = { kind: 'kid', student: studentInput({ indicators: indicatorsOf(profile), history: profile.history ?? [] }, now(), indicatorLabel) };
     if (!analysisReady(input)) throw notEnough();
     const fingerprint = analysisFingerprint(input);
     const hit = await cached('kid', null, accountId, fingerprint);
-    if (hit) return c.json({ job: jobs.start(accountId, 'me', async () => fromStored(hit, 'cache')) });
-    if (jobs.running(accountId) >= JOBS_PER_OWNER) throw new ApiError(429, 'ai_busy', '上一個分析還在跑，請等它跑完');
-    const used = (
-      await db.query<{ n: number }>("SELECT count(*)::int AS n FROM ai_reports WHERE kind = 'kid' AND account_id = $1 AND created_at >= $2::timestamptz", [accountId, taiwanDayStart(now())])
-    )[0].n;
+    if (hit) return c.json({ job: await jobs.start(accountId, 'me', async () => fromStored(hit, 'cache')) });
+    if ((await jobs.running(accountId)) >= JOBS_PER_OWNER) throw new ApiError(429, 'ai_busy', '上一個分析還在跑，請等它跑完');
+    const used = Number(
+      (await db.query<{ n: number }>("SELECT count(*) AS n FROM ai_reports WHERE kind = 'kid' AND account_id = ? AND created_at >= ?", [accountId, taiwanDayStart(now())]))[0].n,
+    );
     if (used >= deps.limits.kid) throw new ApiError(429, 'ai_quota', `今天的 AI 分析次數（${deps.limits.kid} 次）用完了，明天再試`);
-    const id = jobs.start(accountId, 'me', async () => {
+    const id = await jobs.start(accountId, 'me', async () => {
       const report = await callAi(generator, input);
       const stored: StoredResult = report ?? { rules: true };
       await save(input, { room: null, account: accountId, user: null }, fingerprint, stored);
@@ -225,6 +230,6 @@ export function registerAnalysisRoutes(app: Hono, deps: AnalysisDeps): void {
 
   app.get('/api/me/ai-analysis/:job', async (c) => {
     const accountId = await deps.authenticateKid(c);
-    return peek(jobs.take(c.req.param('job'), accountId, 'me'), c);
+    return peek(await jobs.take(c.req.param('job'), accountId, 'me'), c);
   });
 }

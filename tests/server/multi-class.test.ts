@@ -222,7 +222,7 @@ describe('退出與移出（只影響那一班）', () => {
     const solo = await joinRoom(call, school.code, '阿寶');
     const r = await call('DELETE', `/api/teacher/rooms/${school.code}/members/${solo.account.id}`, undefined, school.token);
     expect(r.body.left).toBe(false);
-    expect((await db.query('SELECT 1 FROM accounts WHERE id = $1', [solo.account.id])).length).toBe(0);
+    expect((await db.query('SELECT 1 FROM accounts WHERE id = ?', [solo.account.id])).length).toBe(0);
     expect(onKick).toHaveBeenCalledWith(solo.account.id, expect.any(String));
   });
 });

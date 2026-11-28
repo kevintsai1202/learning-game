@@ -14,7 +14,7 @@ const TOKEN_KEY = 'learning-island-admin-token';
 /** 科目的中文名稱 */
 const SUBJECT_NAMES: Record<string, string> = { math: '數學', zh: '國語', en: '英語', life: '生活與健康' };
 /** 造訪來源的中文名稱 */
-const HOST_NAMES: Record<string, string> = { pages: 'GitHub Pages', zeabur: 'Zeabur', other: '其他' };
+const HOST_NAMES: Record<string, string> = { pages: 'GitHub Pages', cloudflare: 'Cloudflare', zeabur: 'Zeabur', other: '其他' };
 
 /** 讀、存、清 admin 權杖（私密瀏覽擋住 sessionStorage 時只放在記憶體） */
 let memoryToken: string | null = null;

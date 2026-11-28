@@ -223,7 +223,7 @@ describe('收下與不用了', () => {
   it('退款用送出時的價格，不查現在的目錄', async () => {
     const s = await setup();
     const g = (await send(s, s.b.account.id, 'sticker.rocket')).body.gift.id;
-    await db.query(`UPDATE gifts SET price = 7 WHERE id = $1`, [g]);
+    await db.query('UPDATE gifts SET price = 7 WHERE id = ?', [g]);
     await s.call('POST', `/api/gifts/${g}/decline`, {}, s.b.token);
     expect((await me(s, s.a.token)).profile.coins).toBe(100 - 10 + 7);
   });
@@ -232,7 +232,7 @@ describe('收下與不用了', () => {
     const s = await setup();
     const g = (await send(s, s.b.account.id, 'hat.party')).body.gift.id;
     // 模擬小美在收下前自己買了派對帽：直接把帽子寫進她的收藏
-    await db.query(`UPDATE accounts SET profile = jsonb_set(profile, '{inventory}', '["hat.party"]') WHERE id = $1`, [s.b.account.id]);
+    await db.query("UPDATE accounts SET profile = json_set(profile, '$.inventory', json(?)) WHERE id = ?", [JSON.stringify(['hat.party']), s.b.account.id]);
     const r = await s.call('POST', `/api/gifts/${g}/accept`, {}, s.b.token);
     expect(r.status).toBe(200);
     expect(r.body.status).toBe('returned');
@@ -299,7 +299,7 @@ describe('老師移出成員', () => {
     const acc = await s.call('POST', `/api/gifts/${fromA}/accept`, {}, s.c.token);
     expect(acc.body.profile.giftLog[0]).toMatchObject({ from: '小安', itemId: 'sticker.apple' });
     // 小美送出的禮物要退款：先讓小美有金幣送給阿寶，再移出阿寶
-    await db.query(`UPDATE accounts SET profile = jsonb_set(profile, '{coins}', '30') WHERE id = $1`, [s.b.account.id]);
+    await db.query("UPDATE accounts SET profile = json_set(profile, '$.coins', 30) WHERE id = ?", [s.b.account.id]);
     const g = (await s.call('POST', '/api/gifts', { id: gid(), to: s.c.account.id, itemId: 'sticker.whale' }, s.b.token)).body.gift.id;
     expect((await me(s, s.b.token)).profile.coins).toBe(22);
     await s.call('DELETE', `/api/teacher/rooms/${s.code}/members/${s.c.account.id}`, undefined, s.teacher);

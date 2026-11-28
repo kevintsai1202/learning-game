@@ -120,11 +120,12 @@ export function activeCounts(dates: readonly (Date | null)[], now: Date): { toda
   return { today: days.filter((d) => d === today).length, d7: days.filter((d) => d7.has(d)).length, d30: days.filter((d) => d30.has(d)).length };
 }
 
-/** 造訪來源：GitHub Pages、Zeabur、其他（看 Origin 標頭的主機名稱） */
-export function visitHost(origin: string | undefined): 'pages' | 'zeabur' | 'other' {
+/** 造訪來源：GitHub Pages、Cloudflare（正式網域）、Zeabur、其他（看 Origin 標頭的主機名稱） */
+export function visitHost(origin: string | undefined): 'pages' | 'cloudflare' | 'zeabur' | 'other' {
   try {
     const host = new URL(origin ?? '').hostname;
     if (host.endsWith('.github.io')) return 'pages';
+    if (host.endsWith('.aibidding.tw') || host.endsWith('.workers.dev')) return 'cloudflare';
     if (host.endsWith('.zeabur.app')) return 'zeabur';
   } catch {
     // 沒有 Origin 或格式不對
